@@ -21,7 +21,8 @@ export interface JobFormData {
   timeRange: string
   timeOffset: string
   whereFilter: string
-  cron: string
+  // Omit the saved cron from PATCH until a schedule control is edited.
+  preservedCron: string | null
   status: JobStatus
 }
 
@@ -61,6 +62,7 @@ export function getInitialForm(
   prefill?: Partial<CreateJobPayload>
 ): JobFormData {
   if (job) {
+    const schedule = cronToSchedule(job.schedule_cron)
     return {
       name: job.name,
       description: job.description ?? "",
@@ -68,13 +70,12 @@ export function getInitialForm(
       saveBadcaseOnly: job.spec.save_badcase_only !== false,
       datasetUuid: job.dataset_uuid,
       triggerType: job.trigger_type,
-      frequency: cronToSchedule(job.schedule_cron).frequency,
-      firstExecutionTime: cronToSchedule(job.schedule_cron).firstExecutionTime,
+      ...schedule,
       maxTraceCount: 100,
       timeRange: "2m",
       timeOffset: "1h",
       whereFilter: "",
-      cron: job.schedule_cron ?? "",
+      preservedCron: job.schedule_cron,
       status: job.status,
     }
   }
@@ -94,7 +95,7 @@ export function getInitialForm(
     timeRange: "2m",
     timeOffset: "1h",
     whereFilter: "",
-    cron: prefill?.schedule_cron ?? DEFAULT_CRON,
+    preservedCron: null,
     status: prefill?.status ?? "enabled",
   }
 }
@@ -369,6 +370,24 @@ export function scheduleToCron(
   if (frequency === "every12h")
     return `0 ${getRecurringHourList(hour, 12).join(",")} * * *`
   return `0 ${hour} * * *`
+}
+
+// Preset hour lists can start at any point in the cycle. Compare fields
+// independent of list order, keeping all five cron constraints intact.
+function comparableCron(cron: string): string {
+  return cron
+    .trim()
+    .split(/\s+/)
+    .map((field) => field.split(",").sort().join(","))
+    .join(" ")
+}
+
+export function getCustomCron(form: JobFormData): string | null {
+  if (!form.preservedCron) return null
+  const preset = scheduleToCron(form.frequency, form.firstExecutionTime)
+  return comparableCron(form.preservedCron) === comparableCron(preset)
+    ? null
+    : form.preservedCron
 }
 
 export function getComputedFirstExecutionTime(
