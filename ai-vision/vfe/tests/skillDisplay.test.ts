@@ -45,6 +45,7 @@ const {
   resolveSkillDetailFields,
   nativeSkillName,
   resolveCountedSkillSpans,
+  failedSkillReadName,
   splitSkillFrontmatter,
   stripRepeatedTitleHeading,
 } = load<typeof import("../src/labs/skill/skillDisplay.ts")>(
@@ -736,6 +737,119 @@ test("simple wrapped Codex file reads still carry their own failure", () => {
     },
   }
   assert.deepEqual(resolveCountedSkillSpans([span]).failedReads, [span])
+})
+
+test("attached head/tail counts and .system paths keep their read failure", () => {
+  const path = "/Users/dev/.codex/skills/.system/demo/SKILL.md"
+  for (const command of [
+    `head -20 ${path}`,
+    `head -n20 '${path}'`,
+    `tail -c 5 ${path}`,
+    `tail --bytes=5 ${path}`,
+    ["/bin/zsh", "-c", `head -20 ${path}`],
+  ]) {
+    const span = {
+      ...skillRead("read", "demo", 0, 30),
+      status: { code: "ERROR", message: "" },
+      attributes: {
+        "gen_ai.span.kind": "TOOL",
+        "agentic.tool.raw_name": "exec_command",
+        "agentic.tool.call.arguments": JSON.stringify({ cmd: command }),
+      },
+    }
+    const result = resolveCountedSkillSpans([span])
+    assert.deepEqual(result.counted, [], JSON.stringify(command))
+    assert.deepEqual(result.failedReads, [span], JSON.stringify(command))
+    assert.equal(failedSkillReadName(span), "demo")
+  }
+  for (const command of [`head -q ${path}`, `head -20 ${path} /dev/null`]) {
+    const span = {
+      ...skillRead("read", "demo", 0, 30),
+      status: { code: "ERROR", message: "" },
+      attributes: {
+        "gen_ai.span.kind": "TOOL",
+        "agentic.tool.raw_name": "exec_command",
+        "agentic.tool.call.arguments": JSON.stringify({ cmd: command }),
+      },
+    }
+    assert.deepEqual(resolveCountedSkillSpans([span]).counted, [span], command)
+  }
+})
+
+test("a shell failure binds to the read only through the file, for any agent", () => {
+  // Claude Code Bash: the read succeeded and only the trailing step failed.
+  // The file content mentions its own path without an error line.
+  const existing = "/skills/deploy/SKILL.md"
+  const succeeded = {
+    ...skillRead("succeeded", "deploy", 0, 30),
+    status: { code: "ERROR", message: "command failed" },
+    attributes: {
+      "gen_ai.span.kind": "TOOL",
+      "gen_ai.tool.call.name": "Bash",
+      "gen_ai.tool.call.arguments": JSON.stringify({
+        command: `cat ${existing}; false`,
+      }),
+      "gen_ai.tool.call.result": `# deploy\nNote: see ${existing} for details.`,
+    },
+  }
+  assert.deepEqual(resolveCountedSkillSpans([succeeded]).counted, [succeeded])
+
+  // A non-shell reader tool still fails as a whole read.
+  const reader = {
+    ...skillRead("reader", "deploy", 0, 30),
+    status: { code: "ERROR", message: "File does not exist" },
+    attributes: {
+      "gen_ai.span.kind": "TOOL",
+      "gen_ai.tool.call.name": "Read",
+      "gen_ai.tool.call.arguments": JSON.stringify({
+        file_path: "/skills/deploy/SKILL.md",
+        limit: 10,
+      }),
+    },
+  }
+  assert.deepEqual(resolveCountedSkillSpans([reader]).failedReads, [reader])
+
+  // Compound or multi-file Codex commands: stderr names the file that failed.
+  const missing = "/skills/missing/SKILL.md"
+  const noSuchFile = `cat: ${missing}: No such file or directory`
+  for (const command of [
+    `cat ${missing} && printf done`,
+    `cat ${missing} /dev/null`,
+  ]) {
+    const span = {
+      ...skillRead("compound", "missing", 0, 30),
+      status: { code: "OK", message: "" },
+      attributes: {
+        "gen_ai.span.kind": "TOOL",
+        "agentic.tool.type": "skill",
+        "agentic.tool.name": "missing",
+        "agentic.tool.raw_name": "exec_command",
+        "agentic.tool.call.arguments": JSON.stringify({ cmd: command }),
+        "gen_ai.tool.call.result": `Exit code: 1\nOutput:\n${noSuchFile}`,
+      },
+    }
+    const result = resolveCountedSkillSpans([span])
+    assert.deepEqual(result.counted, [], command)
+    assert.deepEqual(result.failedReads, [span], command)
+  }
+  // The same evidence inside a structured shell result names the file too.
+  const structured = {
+    ...skillRead("structured", "missing", 0, 30),
+    attributes: {
+      "gen_ai.span.kind": "TOOL",
+      "gen_ai.tool.call.name": "Bash",
+      "gen_ai.tool.call.arguments": JSON.stringify({
+        command: `cat ${missing} /dev/null`,
+      }),
+      "gen_ai.tool.call.result": JSON.stringify({
+        stderr: noSuchFile,
+        exit_code: 1,
+      }),
+    },
+  }
+  assert.deepEqual(resolveCountedSkillSpans([structured]).failedReads, [
+    structured,
+  ])
 })
 
 test("a native period never merges reads of a different skill", () => {

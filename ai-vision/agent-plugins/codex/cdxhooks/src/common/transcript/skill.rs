@@ -349,6 +349,23 @@ pub(super) fn parse_static_exec_command_wrapper(source: &str) -> Option<String> 
     None
 }
 
+/// `head`/`tail` count options attached to the number: `-20`, `-n20`, `-c20`,
+/// `--lines=20`, `--bytes=20`.
+fn attached_line_count(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix('-') else {
+        return false;
+    };
+    let digits = match rest.strip_prefix('n').or_else(|| rest.strip_prefix('c')) {
+        Some(digits) => digits,
+        None if rest.starts_with('-') => match rest[1..].split_once('=') {
+            Some(("lines" | "bytes", digits)) => digits,
+            _ => return false,
+        },
+        None => rest,
+    };
+    digits.parse::<i64>().is_ok()
+}
+
 fn skill_read_from_argv(arguments: &[&str]) -> Option<String> {
     let (program, operands) = arguments.split_first()?;
     let program = program.rsplit('/').next()?;
@@ -361,6 +378,7 @@ fn skill_read_from_argv(arguments: &[&str]) -> Option<String> {
             {
                 path
             }
+            [count, path @ ..] if attached_line_count(count) => path,
             _ => return None,
         },
         // Recognize the usual range-print form, without interpreting sed scripts.
@@ -369,8 +387,12 @@ fn skill_read_from_argv(arguments: &[&str]) -> Option<String> {
                 return None;
             };
             let range = expression.strip_suffix('p')?;
-            if !range.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '$'))
-                || paths.iter().any(|path| path.starts_with('-') && *path != "--")
+            if !range
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, ',' | '$'))
+                || paths
+                    .iter()
+                    .any(|path| path.starts_with('-') && *path != "--")
             {
                 return None;
             }
@@ -412,13 +434,19 @@ pub(crate) fn extract_skill_read_name(tool: &ToolCall) -> Option<String> {
     if !super::is_shell_tool(&tool.name) {
         return None;
     }
-    let command = tool.input.get("command").or_else(|| tool.input.get("cmd"))?;
+    let command = tool
+        .input
+        .get("command")
+        .or_else(|| tool.input.get("cmd"))?;
     match command {
         Value::String(text) => skill_read_from_shell_text(text),
         Value::Array(arguments) => {
             let argv: Vec<_> = arguments.iter().map(Value::as_str).collect::<Option<_>>()?;
             if let [shell, "-c" | "-lc", command] = argv.as_slice() {
-                if matches!(shell.rsplit('/').next(), Some("sh" | "bash" | "zsh" | "dash" | "ksh")) {
+                if matches!(
+                    shell.rsplit('/').next(),
+                    Some("sh" | "bash" | "zsh" | "dash" | "ksh")
+                ) {
                     return skill_read_from_shell_text(command);
                 }
             }
@@ -426,6 +454,51 @@ pub(crate) fn extract_skill_read_name(tool: &ToolCall) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// True when a failed command's output names this skill's `SKILL.md` as the
+/// file a reader could not open: `cat: <path>/skills/<name>/SKILL.md: No such
+/// file or directory`, `head: cannot open '<path>' for reading: ...`, `bash:
+/// line 1: <path>: ...`. A whole-command exit alone says nothing about which
+/// step failed; this line is the evidence that the Skill read did.
+pub(crate) fn output_names_failed_read(output: &Value, name: &str) -> bool {
+    let suffixes = [
+        format!("/skills/{name}/SKILL.md"),
+        format!("/skills/.system/{name}/SKILL.md"),
+    ];
+    match output {
+        Value::String(text) => text
+            .lines()
+            .any(|line| line_names_failed_read(line, &suffixes)),
+        Value::Object(fields) => ["stderr", "output", "error"].iter().any(|key| {
+            fields
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|text| {
+                    text.lines()
+                        .any(|line| line_names_failed_read(line, &suffixes))
+                })
+        }),
+        _ => false,
+    }
+}
+
+fn line_names_failed_read(line: &str, suffixes: &[String; 2]) -> bool {
+    let Some((program, rest)) = line.split_once(": ") else {
+        return false;
+    };
+    if program.is_empty() || program.len() > 64 || program.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((subject, reason)) = rest.rsplit_once(": ") else {
+        return false;
+    };
+    let subject = subject
+        .trim_end()
+        .strip_suffix(" for reading")
+        .unwrap_or(subject.trim_end())
+        .trim_end_matches(['\'', '"']);
+    !reason.trim().is_empty() && suffixes.iter().any(|suffix| subject.ends_with(suffix))
 }
 
 pub(super) fn detect_skill_from_tool_input(

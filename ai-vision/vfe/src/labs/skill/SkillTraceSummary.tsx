@@ -176,10 +176,17 @@ export function SkillTraceSummary({
   if (!skills.length) return null
 
   const totalCalls = skills.reduce((sum, item) => sum + item.calls, 0)
-  const totalErrors = skills.reduce(
-    (sum, item) => sum + item.errors + item.failedReads,
+  // Call failures and failed reads are different outcomes: keep both totals
+  // so a read that never became a call is not shown as a failed call.
+  const totalErrors = skills.reduce((sum, item) => sum + item.errors, 0)
+  const totalFailedReads = skills.reduce(
+    (sum, item) => sum + item.failedReads,
     0
   )
+  const readFailureText = (count: number) =>
+    count === 1
+      ? t("labs.skill.provenance.readError")
+      : t("labs.skill.provenance.failedReads", { count })
   const matchingGroups = onlyErrors
     ? skills.filter((item) => item.errors > 0 || item.failedReads > 0)
     : skills
@@ -202,6 +209,11 @@ export function SkillTraceSummary({
           {totalErrors ? (
             <span className="font-medium text-[var(--color-error)]">
               {t("labs.skill.trace.failures", { count: totalErrors })}
+            </span>
+          ) : null}
+          {totalFailedReads ? (
+            <span className="font-medium text-[var(--color-error)]">
+              {readFailureText(totalFailedReads)}
             </span>
           ) : null}
         </>
@@ -341,15 +353,6 @@ export function SkillTraceSummary({
                           copyOnlyWhenOverflowing
                         />
                       </div>
-                      {item.calls === 0 ? (
-                        <span className="font-sans text-[var(--color-error)]">
-                          {item.failedReads === 1
-                            ? t("labs.skill.provenance.readError")
-                            : t("labs.skill.provenance.failedReads", {
-                                count: item.failedReads,
-                              })}
-                        </span>
-                      ) : null}
                     </td>
                     <td className="px-3 py-2 font-sans text-[var(--color-text-description)]">
                       {description ? (
@@ -374,7 +377,18 @@ export function SkillTraceSummary({
                           : "text-[var(--color-text-description)]"
                       )}
                     >
-                      {item.errors + item.failedReads}
+                      {[
+                        item.errors
+                          ? t("labs.skill.trace.failures", {
+                              count: item.errors,
+                            })
+                          : null,
+                        item.failedReads
+                          ? readFailureText(item.failedReads)
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ") || 0}
                     </td>
                     <td className="px-3 py-2 text-right font-stats text-[var(--color-text-secondary)]">
                       {formatDurationMs(item.totalMs)}

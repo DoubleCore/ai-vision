@@ -50,7 +50,8 @@ use crate::common::payload_budget::{
 };
 use crate::common::transcript::{
     correlate_subagent_invocations, extract_skill_name_from_command_text, extract_skill_read_name,
-    is_shell_tool, normalized_subagent_activations, shell_exit_code, subagent_anchor_turn_index,
+    is_shell_tool, normalized_subagent_activations, output_names_failed_read, shell_exit_code,
+    subagent_anchor_turn_index,
     subagent_invocation_key, AssistantMessage, CollabAgentEvent, CollabInvocationSource, CollabInvocationState,
     SkillInvocation, SkillInvocationSource, SubagentActivationEvidence, SubagentIdentity,
     SubagentLifecycle, TokenUsage, ToolCall, Turn, TurnTerminalState,
@@ -1420,6 +1421,7 @@ fn build_tool_span_with_suppression(
         "list_agents",
     ];
     let skill_read = extract_skill_read_name(tool_call);
+    let command_skill = extract_skill_name_from_tool_call(tool_call);
     let is_shell = is_shell_tool(&tool_call.name);
     let success = if is_shell && tool_call.success.is_none() {
         shell_exit_code(&tool_call.output).map(|code| code == 0)
@@ -1433,13 +1435,21 @@ fn build_tool_span_with_suppression(
     } else {
         detect_tool_error_from_output(&tool_call.output)
     };
+    // A shell exit belongs to the whole command. A compound or multi-file read
+    // is only known to have failed when the output names the SKILL.md path.
+    let named_failed_read = error.is_some()
+        && skill_read.is_none()
+        && is_shell
+        && command_skill
+            .as_deref()
+            .is_some_and(|name| output_names_failed_read(&tool_call.output, name));
+    let failed_read = (skill_read.is_some() || named_failed_read) && error.is_some();
     let skill_name = skill_read
         .clone()
-        .or_else(|| extract_skill_name_from_tool_call(tool_call))
+        .or_else(|| command_skill.clone())
         .filter(|name| {
-            let is_failed_read = skill_read.is_some() && error.is_some();
             tool_call.name == "Skill"
-                || is_failed_read
+                || failed_read
                 || !suppressed_command_path_skills.contains(&skill_match_key(name))
         });
     let info = if SUBAGENT_TOOL_NAMES.contains(&tool_call.name.as_str()) {
@@ -1486,7 +1496,9 @@ fn build_tool_span_with_suppression(
     ];
 
     append_agentic_tool_attrs_typed(&mut attributes, &info);
-    if info.tool_type == "skill" && skill_read.as_deref() == Some(info.name.as_str()) {
+    if info.tool_type == "skill"
+        && (skill_read.as_deref() == Some(info.name.as_str()) || named_failed_read)
+    {
         attributes.push(OtelAttribute::bool("agentic.tool.derived", true));
     }
 
@@ -6568,6 +6580,60 @@ mod tests {
                 .expect("physical tool span");
             assert_eq!(span["status"]["code"], expected_status);
             assert_eq!(span_attrs(span).iter().any(|attr| attr["key"] == "agentic.tool.derived"), derived);
+        }
+    }
+
+    #[test]
+    fn test_head_counts_and_stderr_named_failures_keep_the_derived_marker() {
+        let _mode = TestPrivacyModeGuard::set(true);
+        let mut turn = make_turn();
+        let mut tool = turn.tool_calls[0].clone();
+        let path = "/private/probe-root/.codex/skills/demo/SKILL.md";
+        let missing = format!("Exit code: 1\nOutput:\ncat: {path}: No such file or directory");
+        for (command, output, leaked) in [
+            (
+                format!("head -20 {path}"),
+                "Exit code: 1\nOutput:\ntext".to_string(),
+                path.to_string(),
+            ),
+            (
+                "cat /private/probe-root/.codex/skills/.system/demo/SKILL.md".to_string(),
+                "Exit code: 1\nOutput:\ntext".to_string(),
+                ".system/demo".to_string(),
+            ),
+            (
+                format!("cat {path} && printf done"),
+                missing.clone(),
+                path.to_string(),
+            ),
+            (format!("cat {path} /dev/null"), missing.clone(), path.to_string()),
+            (
+                format!("cat README.md; echo {path}"),
+                missing.clone(),
+                path.to_string(),
+            ),
+        ] {
+            tool.name = "Bash".to_string();
+            tool.input = json!({"command":command});
+            tool.output = json!(output);
+            turn.tool_calls[0] = tool.clone();
+            let body = build_otel_export_request_for_turn(&turn, 1, "sess", "user", "1", None);
+            let span = exported_spans(&body)
+                .iter()
+                .find(|span| attr_string(span_attrs(span), "gen_ai.tool.call.id") == Some("call-1"))
+                .expect("physical tool span");
+            let attrs = span_attrs(span);
+            assert!(
+                attrs.iter().any(|attr| attr["key"] == "agentic.tool.derived"
+                    && attr["value"]["boolValue"] == true),
+                "{command}"
+            );
+            assert_eq!(
+                attr_string(attrs, "agentic.tool.name").as_deref(),
+                Some("demo"),
+                "{command}"
+            );
+            assert!(!body.to_string().contains(&leaked), "{command}");
         }
     }
 

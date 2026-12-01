@@ -16,7 +16,13 @@ export interface SkillSpanInfo {
  * deepagents `read_file` and friends all end up touching
  * `skills/<name>/SKILL.md` when they load a skill.
  */
-const SKILL_MD_PATH = /skills\/([A-Za-z0-9._-]+)\/SKILL\.md/
+// Codex keeps its bundled skills below an intermediate .system/ directory,
+// which the collector strips before naming the skill.
+const SKILL_MD_PATH = /skills\/(?:\.system\/)?([A-Za-z0-9._-]+)\/SKILL\.md/
+// head/tail count options: -n N / -c N / --lines N / --bytes N split, and
+// -20 / -n20 / -c20 / --lines=20 / --bytes=20 attached to the count.
+const HEAD_TAIL_OPTIONS = new Set(["-n", "-c", "--lines", "--bytes"])
+const ATTACHED_COUNT = /^-(?:n|c)?[+-]?[0-9]+$|^--(?:lines|bytes)=[0-9]+$/
 
 /** Detail rows read the codex SkillInvocation shape out of the arguments JSON. */
 const ARGUMENT_JSON_KEYS = [
@@ -340,6 +346,17 @@ function readSkillName(rawText: string): string | null {
   return null
 }
 
+function skillPathName(text: string): string | null {
+  // The skill a pure SKILL.md path argument refers to, if that is all it is.
+  const trimmed = text.trim()
+  const match = SKILL_MD_PATH.exec(trimmed)
+  return match &&
+    match.index + match[0].length === trimmed.length &&
+    isPurePathArgument(trimmed)
+    ? match[1]
+    : null
+}
+
 function singleReadArgv(
   argv: string[],
   allowShellWrapper = true
@@ -357,9 +374,16 @@ function singleReadArgv(
 
   let paths = operands
   if (program === "head" || program === "tail") {
-    if (/^(?:-n|-c|--lines|--bytes)$/.test(operands[0] ?? "")) {
+    if (HEAD_TAIL_OPTIONS.has(operands[0] ?? "")) {
       if (!/^[+-]?\d+$/.test(operands[1] ?? "")) return null
       paths = operands.slice(2)
+    } else if (operands.length > 1 && ATTACHED_COUNT.test(operands[0])) {
+      paths = operands.slice(1)
+    } else if (
+      operands.length > 1 &&
+      !(operands.length === 2 && operands[0] === "--")
+    ) {
+      return null
     }
     if (paths[0] === "--") paths = paths.slice(1)
   } else if (program === "sed") {
@@ -380,7 +404,11 @@ function singleReadArgv(
   }
   const path = paths[0]
   if (paths.length !== 1 || !path || path.startsWith("#")) return null
-  return /(?:^|\/)skills\/([A-Za-z0-9._-]+)\/SKILL\.md$/.exec(path)?.[1] ?? null
+  return (
+    /(?:^|\/)skills\/(?:\.system\/)?([A-Za-z0-9._-]+)\/SKILL\.md$/.exec(
+      path
+    )?.[1] ?? null
+  )
 }
 
 function singleReadCommand(
@@ -395,32 +423,125 @@ function singleReadCommand(
   )
 }
 
-function singleReadSkillName(value: string): string | null {
-  let payload: unknown = value
-  for (
-    let depth = 0;
-    depth < 2 &&
-    typeof payload === "string" &&
-    /^[{["]/.test(payload.trimStart());
-    depth++
-  ) {
-    try {
-      payload = JSON.parse(payload)
-    } catch {
-      return null
+/** Decoded argument payloads: an envelope object, argv, or raw text. */
+function argumentValues(attrs: Record<string, unknown>): unknown[] {
+  return readArgumentValues(attrs).map((value) => {
+    let payload: unknown = value
+    for (let depth = 0; depth < 2; depth += 1) {
+      if (typeof payload !== "string" || !/^[{["]/.test(payload.trimStart()))
+        break
+      try {
+        payload = JSON.parse(payload)
+      } catch {
+        break
+      }
     }
-  }
-  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
-    const fields = payload as Record<string, unknown>
-    payload = fields.command ?? fields.cmd
-  }
-  if (typeof payload === "string") return singleReadCommand(payload)
-  if (
-    Array.isArray(payload) &&
-    payload.every((arg): arg is string => typeof arg === "string")
-  )
-    return singleReadArgv(payload)
+    return payload
+  })
+}
+
+/** The shell command text an argument payload carries, if any. */
+function shellCommand(payload: unknown): unknown {
+  if (Array.isArray(payload)) return payload
+  if (!payload || typeof payload !== "object") return payload
+  const fields = payload as Record<string, unknown>
+  if ("command" in fields || "cmd" in fields)
+    return fields.command ?? fields.cmd ?? null
   return null
+}
+
+function carriesShellCommand(attrs: Record<string, unknown>): boolean {
+  // The arguments are a shell command rather than a reader tool's path; a
+  // native Skill call never carries one.
+  for (const payload of argumentValues(attrs)) {
+    const command = shellCommand(payload)
+    if (Array.isArray(command)) return true
+    if (typeof command !== "string") continue
+    const tokens = shellTokens(command.trim())
+    const program = tokens[0]?.split("/").at(-1)
+    if (
+      program &&
+      (SKILL_READER_PROGRAMS.has(program) ||
+        SKILL_WRAPPER_PROGRAMS.has(program))
+    )
+      return true
+  }
+  return false
+}
+
+function singleReadPayload(payload: unknown): string | null {
+  // The skill read alone: a single direct SKILL.md operand of a shell reader,
+  // or a reader tool's pure SKILL.md path argument.
+  const command = shellCommand(payload)
+  if (command === null) {
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+      const paths = Object.values(payload as Record<string, unknown>)
+        .filter((item): item is string => typeof item === "string")
+        .map(skillPathName)
+        .filter((name): name is string => name !== null)
+      if (paths.length === 1) return paths[0]
+    }
+    return null
+  }
+  if (typeof command === "string") return singleReadCommand(command)
+  if (
+    Array.isArray(command) &&
+    command.every((arg): arg is string => typeof arg === "string")
+  )
+    return singleReadArgv(command)
+  return null
+}
+
+function readErrorPattern(name: string): RegExp {
+  // A stderr line naming this skill's SKILL.md as the file a reader could not
+  // open: `cat: /skills/<name>/SKILL.md: No such file or directory`, `head:
+  // cannot open '<path>' for reading: ...`, `bash: line 1: <path>: ...`.
+  return new RegExp(
+    `^[^\\n:]{1,64}:(?: \\d+:| line \\d+:)? (?:cannot open |can't read |can't open )?['"]?[^\\n'"]*?skills/(?:\\.system/)?${escapeRegExp(
+      name
+    )}/SKILL\\.md['"]?(?: for reading)?: `,
+    "m"
+  )
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+function errorTexts(value: unknown, depth = 0): string[] {
+  if (typeof value === "string") {
+    const texts = [value]
+    if (depth < 2 && /^[{["]/.test(value.trimStart())) {
+      try {
+        texts.push(...errorTexts(JSON.parse(value), depth + 1))
+      } catch {
+        // Plain text
+      }
+    }
+    return texts
+  }
+  if (!value || typeof value !== "object" || depth >= 4) return []
+  return Object.values(value as Record<string, unknown>).flatMap((item) =>
+    errorTexts(item, depth + 1)
+  )
+}
+
+function errorNamesSkillRead(
+  span: SkillOutcomeSpan,
+  output: unknown,
+  name: string
+): boolean {
+  // The tool's error output names this skill's SKILL.md as the file the
+  // reader failed on, so a compound command's failure belongs to the read.
+  const attrs = span.attributes ?? {}
+  const texts = [
+    span.status?.message,
+    output,
+    attrs["gen_ai.tool.call.result"],
+    attrs["langfuse.observation.output"],
+  ]
+  const pattern = readErrorPattern(name)
+  return errorTexts(texts).some((text) => pattern.test(text))
 }
 
 /**
@@ -581,6 +702,7 @@ export function failedSkillReadName(
   if (!attrs || text(attrs, "gen_ai.span.kind")?.toUpperCase() !== "TOOL")
     return null
   const codexShell = isCodexShell(span, attrs)
+  const shell = codexShell || carriesShellCommand(attrs)
   const outcome = resolveToolSpanOutcome(span, output)
   if (outcome !== "error" && !(codexShell && codexShellFailed(output)))
     return null
@@ -588,14 +710,20 @@ export function failedSkillReadName(
   const reported = nativeSkillName(attrs)
   const name = reported ?? resolveSkillSpanInfo(attrs)?.name
   if (!name) return null
-  if (!codexShell) return reported ? null : name
+  if (reported && !shell) return null
 
-  // A shell exit applies to the whole command. Attribute it to the read only
-  // when the command reads that file alone or the producer marked the read.
-  const argumentValues = readArgumentValues(attrs)
-  if (argumentValues.some((value) => singleReadSkillName(value) === name))
+  // A shell exit applies to the whole command, whichever agent ran it. It is
+  // evidence for the read only when the command reads that file alone or the
+  // error output names the file; a reader tool fails as a whole read.
+  if (
+    argumentValues(attrs).some(
+      (payload) => singleReadPayload(payload) === name
+    ) ||
+    errorNamesSkillRead(span, output, name)
+  )
     return name
-  return reported &&
+  return shell &&
+    reported &&
     outcome === "error" &&
     isTrue(attrs["agentic.tool.derived"]) &&
     ARGUMENT_KEYS.every((key) => {

@@ -308,6 +308,27 @@ class TraceSkillTagTests(unittest.TestCase):
         self.assertEqual(result["tags"], ["manual", "skill:weather"])
         self.assertIn("failed", {observation["id"] for observation in result["observations"]})
 
+    def test_stderr_named_failed_read_in_compound_command_does_not_tag(self):
+        # A whole-command exit is not evidence on its own, but stderr naming
+        # the SKILL.md is, for compound and multi-file readers alike.
+        missing = "/root/.codex/skills/missing/SKILL.md"
+        for command in (f"cat {missing} && printf done", f"cat {missing} /dev/null"):
+            with self.subTest(command=command):
+                compound = skill_read_span("compound", command=command)
+                compound["attributes"].update({
+                    "agentic.tool.type": "skill",
+                    "agentic.tool.name": "missing",
+                    "gen_ai.tool.call.name": "exec_command",
+                    "gen_ai.tool.call.result": (
+                        "Exit code: 1\nOutput:\n"
+                        f"cat: {missing}: No such file or directory"
+                    ),
+                })
+                result = project_trace(
+                    {"traceId": "trace-1", "spans": [span(), compound]}, project_id="p"
+                )
+                self.assertEqual(result["tags"], [])
+
     def test_fallback_invocations_and_non_reader_commands_are_excluded(self):
         fallback = span(
             "native",

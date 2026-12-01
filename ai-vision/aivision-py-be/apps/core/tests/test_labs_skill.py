@@ -522,6 +522,144 @@ class ScanSkillWindowTests(SimpleTestCase):
             },
         )
 
+    def test_system_directory_reads_name_the_skill_in_both_collection_modes(self):
+        # Codex bundles its own skills below an intermediate .system/ directory.
+        path = "/Users/dev/.codex/skills/.system/demo/SKILL.md"
+        span = _skill_span("read", "root", "demo")
+        span["attributes"].update({
+            "agentic.tool.type": "skill",
+            "agentic.tool.name": "demo",
+            "agentic.tool.derived": True,
+            "agentic.tool.raw_name": "exec_command",
+            "agentic.tool.call.arguments": json.dumps({"cmd": f"cat {path}"}),
+            "gen_ai.tool.call.result": (
+                f"Exit code: 1\nOutput:\ncat: {path}: No such file or directory"
+            ),
+        })
+
+        # Full collection keeps the command and stderr; privacy redacts both.
+        redacted = {
+            "agentic.tool.call.arguments": "[REDACTED]",
+            "gen_ai.tool.call.result": "[REDACTED]",
+        }
+        for attributes in ({}, redacted):
+            with self.subTest(attributes=attributes):
+                span["attributes"].update(attributes)
+                span["status"] = {"code": "ERROR"} if attributes else {"code": "OK"}
+                result = _scan_skill_window([_trace("t", [span])], "Codex")
+                skill = result["skills"][0]
+                for stats in (result["overview"], skill):
+                    self.assertEqual(stats["calls"], 0)
+                    self.assertEqual(stats["failedReads"], 1)
+                [row] = skill["recentCalls"]
+                self.assertEqual(row["name"], "demo")
+                self.assertTrue(row["failedRead"])
+
+        # The same command without a collector label derives from its shape.
+        span["attributes"].pop("agentic.tool.type")
+        span["attributes"].pop("agentic.tool.derived")
+        span["attributes"].pop("gen_ai.tool.call.result")
+        span["attributes"]["agentic.tool.call.arguments"] = json.dumps({"cmd": f"cat {path}"})
+        span["status"] = {"code": "OK"}
+        result = _scan_skill_window([_trace("t", [span])], "Codex")
+        self.assertEqual((result["overview"]["calls"], result["overview"]["failedReads"]), (1, 0))
+        self.assertEqual(result["skills"][0]["name"], "demo")
+
+    def test_attached_head_tail_counts_keep_their_read_failure(self):
+        path = "/private/skills/deploy/SKILL.md"
+        for command in (
+            f"head -20 {path}",
+            f"head -n20 '{path}'",
+            f"tail -c 5 {path}",
+            f"tail --bytes=5 {path}",
+            ["/bin/zsh", "-c", f"head -20 {path}"],
+        ):
+            with self.subTest(command=command):
+                span = _skill_span("read", "root", "deploy")
+                span["attributes"].update({
+                    "agentic.tool.raw_name": "exec_command",
+                    "agentic.tool.call.arguments": json.dumps({"command": command}),
+                })
+                span["status"] = {"code": "ERROR"}
+                result = _scan_skill_window([_trace("t", [span])], "Codex")
+                self.assertEqual(
+                    (result["overview"]["calls"], result["overview"]["failedReads"]),
+                    (0, 1),
+                )
+
+        for command in (f"head -q {path}", f"head -20 {path} /dev/null"):
+            with self.subTest(command=command):
+                span = _skill_span("read", "root", "deploy")
+                span["attributes"].update({
+                    "agentic.tool.raw_name": "exec_command",
+                    "agentic.tool.call.arguments": json.dumps({"cmd": command}),
+                })
+                span["status"] = {"code": "ERROR"}
+                result = _scan_skill_window([_trace("t", [span])], "Codex")
+                self.assertEqual(
+                    (result["overview"]["calls"], result["overview"]["failedReads"]),
+                    (1, 0),
+                )
+
+    def test_shell_failure_binds_to_the_read_by_file_evidence_regardless_of_agent(self):
+        existing = "/skills/deploy/SKILL.md"
+        # Claude Code Bash: the read succeeded and only the trailing step failed.
+        # The file content mentions its own path without an error line.
+        succeeded = _skill_span("succeeded", "root", "deploy")
+        succeeded["attributes"].update({
+            "gen_ai.tool.call.name": "Bash",
+            "agentic.tool.call.arguments": json.dumps({"command": f"cat {existing}; false"}),
+            "gen_ai.tool.call.result": f"# deploy\nNote: see {existing} for details.",
+        })
+        succeeded["status"] = {"code": "ERROR", "message": "command failed"}
+        result = _scan_skill_window([_trace("t", [succeeded])], "Claude Code")
+        self.assertEqual(
+            (result["overview"]["calls"], result["overview"]["failedReads"], result["overview"]["errors"]),
+            (1, 0, 1),
+        )
+
+        # A non-shell reader tool still fails as a whole read.
+        reader = _skill_span("reader", "root", "deploy")
+        reader["attributes"]["gen_ai.tool.call.name"] = "Read"
+        reader["status"] = {"code": "ERROR", "message": "File does not exist"}
+        result = _scan_skill_window([_trace("t", [reader])], "Claude Code")
+        self.assertEqual((result["overview"]["calls"], result["overview"]["failedReads"]), (0, 1))
+
+        missing = "/skills/missing/SKILL.md"
+        no_such_file = f"cat: {missing}: No such file or directory"
+        # Compound or multi-file commands: stderr names the file that failed.
+        for command in (
+            f"cat {missing} && printf done",
+            f"cat {missing} /dev/null",
+            f"cat {missing}; echo done",
+        ):
+            with self.subTest(command=command):
+                span = _skill_span("compound", "root", "missing")
+                span["attributes"].update({
+                    "agentic.tool.type": "skill",
+                    "agentic.tool.name": "missing",
+                    "agentic.tool.raw_name": "exec_command",
+                    "agentic.tool.call.arguments": json.dumps({"cmd": command}),
+                    "gen_ai.tool.call.result": f"Exit code: 1\nOutput:\n{no_such_file}",
+                })
+                result = _scan_skill_window([_trace("t", [span])], "Codex")
+                self.assertEqual(
+                    (result["overview"]["calls"], result["overview"]["failedReads"]),
+                    (0, 1),
+                )
+        # The same evidence inside a structured shell result names the file too.
+        structured = _skill_span("structured", "root", "missing")
+        structured["attributes"].update({
+            "gen_ai.tool.call.name": "Bash",
+            "agentic.tool.call.arguments": json.dumps({"command": f"cat {missing} /dev/null"}),
+            "gen_ai.tool.call.result": json.dumps({"stderr": no_such_file, "exit_code": 1}),
+        })
+        result = _scan_skill_window([_trace("t", [structured])], "Claude Code")
+        self.assertEqual(
+            (result["overview"]["calls"], result["overview"]["failedReads"]),
+            (0, 1),
+        )
+
     def test_missing_duration_and_time_are_unknown_not_zero_or_epoch(self):
         span = _native_skill_span("missing", "root", "deploy")
         span.pop("start_time_unix_nano")

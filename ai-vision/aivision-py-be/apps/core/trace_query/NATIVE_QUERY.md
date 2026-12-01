@@ -170,6 +170,14 @@ Span IDs. Skill call counts, status rates, duration statistics, relations and
 Trace Skill tags use the counted calls. Native Skill calls retain their
 reported outcomes.
 
+A shell exit code belongs to the whole command, whichever agent ran it. It
+marks the read as failed only when the command reads that `SKILL.md` alone
+(single-file `cat`, `head`, `tail` and `sed` forms, including the `.system/`
+bundled-skill directory), when the tool's error output names the file
+(`cat: <path>/SKILL.md: No such file or directory`), or when the collector
+marked the span `agentic.tool.derived` and redacted the arguments. A reader tool
+with a single path argument fails as a whole read.
+
 `relations` contains only ancestor links established by the recalled candidates.
 An ordinary intermediate span is not recalled by this endpoint, so its missing
 ancestry cannot establish a Skill relation. The current Skill UI does not render

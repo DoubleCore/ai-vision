@@ -173,7 +173,10 @@ for (const { label, masked, failedRead } of variants) {
       }),
     })
     await expect(summary).toContainText("1 skills · 0 calls")
-    await expect(summary).toContainText("1 failed")
+    // The read never became a call: it is reported as a failed read, not as
+    // a failed call.
+    await expect(summary).not.toContainText("1 failed")
+    await expect(summary).toContainText("Read failed")
     await expect(
       summary.getByRole("row").filter({ hasText: name })
     ).toContainText("Read failed")
