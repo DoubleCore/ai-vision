@@ -199,6 +199,92 @@ class QuickRunDatabaseTests(TestCase):
         )
         self.assertEqual(len(self.created), 1)
 
+    def test_receipt_filters_cached_point_and_trend_examples_and_foreign_tasks(self):
+        from django.core.cache import cache
+
+        from apps.core.views import agentlens_proxy as proxy
+
+        submit(self.user, self.space.uuid, self.agent.uuid, self.body)
+        receipt = DiagnosisQuickRunRequest.objects.get()
+        real_gateway = self.remote
+
+        def gateway(method, path, **kwargs):
+            context = real_gateway(method, path, **kwargs)
+            if path.endswith("/context"):
+                context["definitions"] = {
+                    "dg": {"uuid": "dg"},
+                    "text": {"uuid": "text"},
+                }
+            return context
+
+        self.gateway.side_effect = gateway
+        good = {"trace_id": "trace-a", "diagnoser_uuid": "text", "good": 1, "bad": 0}
+        skipped = {
+            "trace_id": "trace-a",
+            "diagnoser_uuid": "dg",
+            "phase": "evaluate",
+            "reason": "missing_required_evidence",
+            "evidence": ["final_response"],
+        }
+        point = {
+            "task_uuid": receipt.task_uuid,
+            "definition_source": "task_snapshot",
+            "global": {"score": 50},
+            "skip_reasons": {"dg": {"missing_required_evidence": 2}},
+            "check_examples": {
+                "evaluated": [
+                    good,
+                    {**good, "trace_id": "foreign-trace"},
+                    {**good, "tool_output": "private"},
+                ],
+                "skipped": [skipped, {**skipped, "diagnoser_uuid": "foreign-check"}],
+            },
+        }
+        upstream = {"tasks": [point, {**point, "task_uuid": "foreign-task"}]}
+
+        def resource(path):
+            if path == f"/api/v1/task/{receipt.task_uuid}":
+                return proxy.success_response(
+                    {"uuid": receipt.task_uuid, "job_uuid": receipt.job_uuid}
+                )
+            self.assertEqual(path, f"/api/v1/job/{receipt.job_uuid}")
+            return proxy.success_response(
+                {
+                    "uuid": receipt.job_uuid,
+                    "space_uuid": self.space.uuid,
+                    "agent_uuid": self.agent.uuid,
+                }
+            )
+
+        with patch.object(proxy, "_forward_get", side_effect=resource):
+            for exact in (False, True):
+                params = {"job_uuid": receipt.job_uuid}
+                if exact:
+                    params["task_uuid"] = receipt.task_uuid
+                key = proxy._cache_key(
+                    f"diagnosis-stats:{self.user.uuid}",
+                    "/api/v1/diagnosis-stats",
+                    {k: [v] for k, v in params.items()},
+                )
+                cache.set(key, upstream, 30)
+                response = self.client.get(
+                    self.base + "/stats", {**params, "agent_uuid": self.agent.uuid}
+                )
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual(
+                    response.data["data"]["tasks"],
+                    [
+                        {
+                            **point,
+                            "check_examples": {
+                                "skipped": [skipped],
+                                "evaluated": [good],
+                            },
+                        }
+                    ],
+                )
+                self.assertEqual(cache.get(key), upstream)
+
     def test_revoked_execute_and_other_user_cannot_read_warm_stats(self):
         from django.core.cache import cache
 
@@ -547,6 +633,112 @@ class QuickRunDatabaseTests(TestCase):
             )
         self.assertEqual(response.status_code, 403)
         cached.assert_not_called()
+
+    def test_window_point_and_trend_reauthorize_native_route_after_cache(self):
+        from apps.core.permissions.constants import (
+            ROLE_PERMISSIONS,
+            TELEMETRY_TRACE_READ,
+        )
+        from apps.core.views import agentlens_proxy as proxy
+
+        self.space.type = 2
+        self.space.save(update_fields=["type"])
+        job = {
+            "uuid": "job",
+            "space_uuid": self.space.uuid,
+            "agent_uuid": self.agent.uuid,
+        }
+        self.gateway.side_effect = lambda *args, **kwargs: job
+        task = {"uuid": "task", "job_uuid": "job", "attempt": 2}
+
+        def get(path, *args, **kwargs):
+            return proxy.success_response(task if "/task/" in path else job)
+
+        self.enterContext(patch.object(proxy, "_forward_get", side_effect=get))
+        entry = {
+            "trace_id": "observed",
+            "diagnoser_uuid": "followup",
+            "phase": "applicability",
+            "reason": "missing_required_evidence",
+            "evidence": ["conversation_history"],
+        }
+        stored = {
+            "task_uuid": "task",
+            "definition_source": "task_snapshot",
+            "global": {
+                "score": 50,
+                "categories": [{"diagnosers": [{"uuid": "followup"}]}],
+            },
+            "skip_reasons": {"followup": {"missing_required_evidence": 1}},
+            "window_checks": {
+                "task_uuid": "task",
+                "job_uuid": "job",
+                "attempt": 2,
+                "space_uuid": self.space.uuid,
+                "agent_uuid": self.agent.uuid,
+                "owner_id": "",
+                "source": ["signoz_traces", "actual-product"],
+                "checks": {
+                    "skipped": [entry, {**entry, "evidence": ["private content"]}],
+                    "evaluated": [],
+                },
+            },
+        }
+        cached = self.enterContext(
+            patch.object(
+                proxy,
+                "_forward_get_cached",
+                side_effect=lambda *a, **k: proxy.success_response({"tasks": [stored]}),
+            )
+        )
+
+        def read(**params):
+            response = self.client.get(
+                self.base + "/stats",
+                {
+                    "job_uuid": "job",
+                    "agent_uuid": self.agent.uuid,
+                    "window_table": "forged",
+                    "window_product": "forged",
+                    **params,
+                },
+            )
+            self.assertEqual(response.status_code, 200, response.data)
+            point = response.data["data"]["tasks"][0]
+            self.assertNotIn("window_checks", point)
+            self.assertEqual(point["global"], stored["global"])
+            self.assertEqual(point["skip_reasons"], stored["skip_reasons"])
+            return point["check_examples"]
+
+        for selection in ({}, {"task_uuid": "task"}):
+            self.assertEqual(read(**selection), {"skipped": [entry], "evaluated": []})
+            self.assertEqual(
+                cached.call_args.args[1]["window_product"], "actual-product"
+            )
+            with patch.dict(
+                ROLE_PERMISSIONS, {1: ROLE_PERMISSIONS[1] - {TELEMETRY_TRACE_READ}}
+            ):
+                self.assertEqual(
+                    read(**selection)["skipped"], [{**entry, "trace_id": None}]
+                )
+                self.assertNotIn("window_table", cached.call_args.args[1])
+        task["attempt"] = 3
+        self.assertIsNone(read(task_uuid="task"))
+        stored["window_checks"]["agent_uuid"] = "other"
+        self.assertIsNone(read())
+        stored["window_checks"]["agent_uuid"] = self.agent.uuid
+        self.assertIsNone(read(owner_id="someone-else"))
+        stored["window_checks"]["owner_id"] = self.user.uuid
+        self.assertEqual(
+            read(owner_id="someone-else")["skipped"], [{**entry, "trace_id": None}]
+        )
+        stored["window_checks"]["owner_id"] = ""
+        DataSource.objects.filter(agent_type=self.kind).update(
+            config={"agent_product_filter": "moved"}
+        )
+        self.assertEqual(read()["skipped"], [{**entry, "trace_id": None}])
+        self.assertEqual(cached.call_args.args[1]["window_product"], "moved")
+        self.assertEqual(entry["trace_id"], "observed")
 
     def test_exact_legacy_business_point_keeps_read_and_rejects_wrong_scope_or_job(
         self,
