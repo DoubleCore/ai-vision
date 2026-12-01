@@ -1578,6 +1578,31 @@ Task safe diagnoser metadata 可额外带 builtin_key/canonical_variant/prompt_v
 新的 trusted snapshot policy 不是 HTTP 任意开关，quick/retest 创建服务完成本人 Trace/Space/binding 授权后提供。
 详见 [通用 Core](diagnoser/llm/general-core.md) 和 [调度与 Task 预算](scheduling.md)。
 
+### Resolve a page of explicit trace history
+
+The internal platform-token endpoint `POST /api/v1/runs/trace-history` accepts
+`space_uuid`, `agent_uuid`, `trace_id`, and 1–20 platform-authorized receipts.
+Each receipt supplies `receipt_uuid`, `dataset_uuid`, `job_uuid`, `task_uuid`,
+the full fixed `trace_ids` and the accepted plan's `dataset_spec`. AgentLens
+validates the frozen Job, Dataset, selections, source table, runtime and the
+Space, observation subject and product column/value pairs used by the worker.
+An expired Task or inconsistent source or receipt is omitted.
+
+One telemetry query finds candidate Record UUIDs for the exact trace and Tasks.
+For those UUIDs it resolves the same tenant, Record type, 90-day window and
+descending attempt/period order as standard Record detail. Only a unique latest
+version with a readable canonical detail, consistent envelope, matching Space
+and exact check identity supplies a verdict and link. A tied latest version or
+mismatched detail leaves the check without Record evidence.
+A recorded single-trace check skip remains visible when another projection was
+incomplete. Multi-trace selections require complete all-skipped coverage to
+prove a skip without a Record. Mixed counters leave the outcome unknown.
+
+Creation and replay return the persisted Task `scheduled_at` with its UTC
+offset. The internal `POST /api/v1/runs/task-schedules` accepts up to 100
+`task_uuids` and returns their retained schedules for Django's historical
+index backfill. Django owns end-user authorization and pagination.
+
 ### Run a saved diagnoser on selected Traces
 
 The browser calls `GET /v1/spaces/{space}/diagnose/runs/options?agent_uuid=...` and

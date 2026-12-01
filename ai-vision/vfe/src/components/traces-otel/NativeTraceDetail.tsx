@@ -52,6 +52,7 @@ import {
   HoverCardContent,
   HoverCardTrigger,
 } from "@/components/ui/hover-card"
+import { TraceDiagnosisHistory } from "@/components/diagnose/TraceDiagnosisHistory"
 import { IOSection, DetailSection, MetadataTree } from "./shared/MetadataTree"
 import { formatJsonHighlighted } from "./shared/JsonDetailWidgets"
 import {
@@ -1246,6 +1247,27 @@ export function NativeTraceDetail({
                       >
                         {t("diagnose.quick.open")}
                       </Button>
+                    ) : null}
+                    {onRunDiagnosis &&
+                    traceId &&
+                    agentUuid &&
+                    agentProduct &&
+                    userUuid ? (
+                      <TraceDiagnosisHistory
+                        key={JSON.stringify([
+                          userUuid,
+                          spaceId,
+                          agentUuid,
+                          traceId,
+                        ])}
+                        {...{
+                          spaceId,
+                          agentUuid,
+                          agentProduct,
+                          userUuid,
+                          traceId,
+                        }}
+                      />
                     ) : null}
                     <HeaderIconButton
                       label={t("share.title")}
