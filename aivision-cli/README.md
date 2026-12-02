@@ -832,19 +832,60 @@ Release requires access. Before replacing the CLI, check each selected asset's
 checksum and match the CLI version to the manifest. A missing channel is not
 permission to substitute Dev.
 
-On Linux and macOS, an `aiv` that supports `release prepare` can do this
-download and verification in one step:
+On Linux and macOS, check `aiv release prepare --help` on the deployment host.
+If its help lists `--base-vars`, prepare the target kit using the command that
+matches the **original** deployment. For Docker installed with a direct
+`aiv cast` or `aiv cast --var …`, use:
 
 ```sh
 aiv release prepare --version v0.6.1 --database ce
-./aiv-release-v0.6.1/aiv --version
 ```
 
-Use `--database seekdb` for an existing seekdb deployment. The command accepts
-fixed public Stable, RC and Daily tags. It verifies the manifest identity and
-SHA-256 checksums, and writes the target CLI, manifest and matching variables to
-a new directory. Use `--output` to choose another new directory. Preparing
-these files leaves the installed CLI and the running deployment in place.
+If the original command used a private vars file, supply that file:
+
+```sh
+aiv release prepare --version v0.6.1 --database ce --base-vars ./production.vars.yaml
+```
+
+Use `--database seekdb` for an existing seekdb deployment. The target can be
+a fixed Stable, RC or Daily tag. Both forms write a fresh `aiv-release-v0.6.1/`
+directory. Use `--output` to choose a different new directory.
+`upgrade.vars.yaml` contains the five target service image digests and
+`AIVISION_RELEASE_MANIFEST_BASE64`. Supplying `--base-vars` also carries over
+the effective scalar settings from that file, including private database
+configuration. The CLI prints the target public image references. It writes
+the generated vars with mode 0600 inside the private kit directory. The kit
+also contains the verified original vars asset, manifest and target CLI.
+
+Older CLIs can use the target Release's checksums, CLI and vars assets directly.
+For existing deployments on this path, merge just the five service pins and
+manifest into a private copy of the original vars, or a new overlay for a
+direct `cast` installation. Preserve the original database settings.
+
+After checking the upgraded instance and a retained Trace, finish installing
+the target CLI. Inspect `command -v aiv` and confirm the permanent binary
+belongs to your manual installation. If a package manager, symlink manager or
+private distribution owns it, upgrade through that owner and verify the exact
+target version. For a regular, manually installed CLI, use its actual
+permanent path below. The helper checks the staged binary's SHA-256 and
+version, backs up the old executable, prints its location and replaces the
+binary atomically:
+
+```sh
+sh "$AIV_RELEASE_DIR/install-prepared-cli.sh" "$HOME/.local/bin/aiv"
+```
+
+Open a new terminal and check the resolved path and version together.
+Substitute the actual kit and installation paths:
+
+```sh
+command -v aiv
+sh /absolute/path/to/aiv-release-v0.6.1/install-prepared-cli.sh --check "$HOME/.local/bin/aiv"
+```
+
+A shadowing executable or old version exits with a failure and identifies the
+actual path or version. Correct the [shell startup configuration](#make-aiv-available-in-new-terminals)
+and repeat the check.
 
 Select one manifest for the whole stack. The public service packages are
 `frontend`, `backend`, `ingest-gateway`, `diagnosis`, and `data-backend`
@@ -861,17 +902,20 @@ blueprint's rolling `latest` tag. Existing custom registry prefixes keep
 their historical image names. Set each service's `*_IMAGE` for mirrors using
 different names or to pin an exact digest.
 
-For Docker, merge all five verified image entries and
-`AIVISION_RELEASE_MANIFEST_BASE64` into the existing private deployment vars
-file, updating keys without duplicates. Retain its datastore, credentials,
-fixed history start, addresses and ports; the CLI takes only one `--vars-file`.
-Update any existing role aliases in the file because they take precedence over
-legacy keys in the same layer. Environment and CLI overrides have higher
-precedence than the vars file.
-External databases retain their existing connection and image settings. Run:
+For an existing managed Docker stack, use the staged CLI and generated
+`upgrade.vars.yaml`. Supply the original namespace, workdir and blueprint as
+applicable so the CLI reads that deployment's saved settings. Preserve other
+original overrides and private credential sources. Reconcile environment and
+flag overrides for service images and the release manifest because these
+layers take priority over the file. Verify the original resources, mounts and
+recoverable backups before running the upgrade. For example, in Bash, with
+the original namespace and workdir set in the environment:
 
 ```bash
-aiv cast --vars-file ./aivision.vars.yaml --var IMAGE_PULL=always
+AIV_RELEASE_DIR="$PWD/aiv-release-v0.6.1"
+selectors=(--namespace "${AIV_NAMESPACE:?}" --workdir "${AIV_WORKDIR:?}")
+"$AIV_RELEASE_DIR/aiv" gauge "${selectors[@]}" --vars-file "$AIV_RELEASE_DIR/upgrade.vars.yaml"
+"$AIV_RELEASE_DIR/aiv" cast "${selectors[@]}" --vars-file "$AIV_RELEASE_DIR/upgrade.vars.yaml"
 ```
 
 Preserve `--namespace`, `--workdir` and `--file` selectors on subsequent commands

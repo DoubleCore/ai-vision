@@ -296,8 +296,12 @@ func loadVarsFile(path string) (map[string]string, error) {
 	if err := yaml.Unmarshal(raw, &m); err != nil {
 		return nil, fmt.Errorf("parse vars file %s: %w", path, err)
 	}
+	return scalarVars(path, m)
+}
+
+func scalarVars(path string, values map[string]any) (map[string]string, error) {
 	out := map[string]string{}
-	for k, v := range m {
+	for k, v := range values {
 		switch t := v.(type) {
 		case nil:
 			out[k] = ""

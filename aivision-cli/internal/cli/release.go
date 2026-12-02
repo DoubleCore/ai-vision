@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,9 @@ import (
 
 const officialReleaseRepository = "antgroup/ai-vision"
 
+//go:embed install-prepared-cli.sh
+var preparedInstaller string
+
 var (
 	// Match the publisher's formal version syntax. Daily and Dev use reserved suffixes.
 	versionedReleaseTag = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z]+)([.-][0-9A-Za-z]+)*)?$`)
@@ -37,7 +41,7 @@ func cmdRelease(args []string) error {
 		return errors.New("use the approved private release kit for this distribution")
 	}
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Println("Usage: aiv release prepare --version vX.Y.Z [--database ce|seekdb] [--output DIR]")
+		fmt.Println("Usage: aiv release prepare --version vX.Y.Z [--database ce|seekdb] [--base-vars FILE] [--output DIR]")
 		return nil
 	}
 	if args[0] != "prepare" {
@@ -46,6 +50,7 @@ func cmdRelease(args []string) error {
 	fs := flag.NewFlagSet("release prepare", flag.ContinueOnError)
 	tag := fs.String("version", "", "published Stable, RC or Daily release tag")
 	database := fs.String("database", "ce", "datastore of the existing deployment: ce or seekdb")
+	baseVars := fs.String("base-vars", "", "original private deployment vars to include in upgrade.vars.yaml")
 	output := fs.String("output", "", "new directory (default: aiv-release-<tag>)")
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -100,10 +105,12 @@ func cmdRelease(args []string) error {
 		},
 	}
 	base := "https://github.com/" + officialReleaseRepository + "/releases/download/" + canonicalTag
-	if err := prepareRelease(client, base, canonicalTag, version, archive, vars, *output); err != nil {
+	if err := prepareRelease(client, base, canonicalTag, version, archive, vars, *baseVars, *output); err != nil {
 		return err
 	}
 	fmt.Printf("Verified %s in %s (%s, release-manifest.json and aiv).\n", canonicalTag, *output, vars)
+	fmt.Println("Use upgrade.vars.yaml with the original deployment selectors. After verifying the upgrade, inspect 'command -v aiv'.")
+	fmt.Println("For a manually installed CLI, run from the kit directory: sh ./install-prepared-cli.sh /absolute/path/to/aiv")
 	return nil
 }
 
@@ -117,7 +124,7 @@ func releaseArchive(system, arch string) (string, error) {
 	return "aiv-" + system + "-" + arch + ".tar.gz", nil
 }
 
-func prepareRelease(client *http.Client, base, tag, version, archive, vars, output string) error {
+func prepareRelease(client *http.Client, base, tag, version, archive, vars, baseVars, output string) error {
 	output = filepath.Clean(output)
 	if _, err := os.Lstat(output); !errors.Is(err, os.ErrNotExist) {
 		if err != nil {
@@ -162,17 +169,29 @@ func prepareRelease(client *http.Client, base, tag, version, archive, vars, outp
 			}
 		}
 	}
-	if err := extractReleaseBinary(filepath.Join(stage, archive), filepath.Join(stage, "aiv")); err != nil {
-		return fmt.Errorf("extract release CLI: %w", err)
-	}
-	if err := os.Mkdir(output, 0700); err != nil {
+	pins, err := writeUpgradeVars(stage, vars, baseVars)
+	if err != nil {
 		return err
 	}
-	for _, name := range []string{manifest, vars, "aiv"} {
-		if err := os.Rename(filepath.Join(stage, name), filepath.Join(output, name)); err != nil {
-			_ = os.RemoveAll(output)
+	binaryHash := sha256.New()
+	if err := extractReleaseBinary(filepath.Join(stage, archive), filepath.Join(stage, "aiv"), binaryHash); err != nil {
+		return fmt.Errorf("extract release CLI: %w", err)
+	}
+	installer := strings.NewReplacer("@VERSION@", version, "@SHA256@", hex.EncodeToString(binaryHash.Sum(nil))).Replace(preparedInstaller)
+	if err := os.WriteFile(filepath.Join(stage, "install-prepared-cli.sh"), []byte(installer), 0600); err != nil {
+		return err
+	}
+	for _, name := range []string{archive, checksums} {
+		if err := os.Remove(filepath.Join(stage, name)); err != nil {
 			return err
 		}
+	}
+	if err := os.Rename(stage, output); err != nil {
+		return err
+	}
+	fmt.Println("Target image pins in upgrade.vars.yaml:")
+	for _, pin := range pins {
+		fmt.Println(" ", pin)
 	}
 	return nil
 }
@@ -244,7 +263,7 @@ func verifyReleaseManifest(path, tag, version string) error {
 	return nil
 }
 
-func extractReleaseBinary(archive, destination string) error {
+func extractReleaseBinary(archive, destination string, digest io.Writer) error {
 	file, err := os.Open(archive)
 	if err != nil {
 		return err
@@ -275,7 +294,7 @@ func extractReleaseBinary(archive, destination string) error {
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(f, files)
+		_, err = io.Copy(io.MultiWriter(f, digest), files)
 		if err := errors.Join(err, f.Close()); err != nil {
 			return err
 		}
