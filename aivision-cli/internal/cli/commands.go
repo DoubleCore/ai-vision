@@ -42,6 +42,8 @@ func platformCommand(cmd string, args []string) (bool, error) {
 		err = cmdSimple("forge", args, func(a *runtime.App) error { return a.Forge() })
 	case "cast":
 		err = cmdCast(args)
+	case "release":
+		err = cmdRelease(args)
 	case "generate":
 		err = cmdGenerate(args)
 	case "destroy":
@@ -761,6 +763,7 @@ Query (AI Vision OpenAPI; uses the current space's SpaceKey and Agent context):
   query metadata  Space/agent metadata       (aiv query metadata events)
 
 Deploy:
+  release     Download and verify a versioned release for an upgrade
   plugin      Install/status/logs/remove an optional OpenShell Sandbox plugin
   gauge       Validate the selected target's prerequisites and configuration
   forge       Docker: clone/update repos and build declared source artifacts

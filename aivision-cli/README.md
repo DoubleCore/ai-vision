@@ -36,6 +36,42 @@ numeric parts without leading zeros, optionally followed by prerelease segments
 separated by dots or hyphens (for example, `0.1.0-rc.1`); `+build` is not accepted.
 Unstamped developer builds report `dev`.
 
+## Install on Linux or macOS
+
+Use the versioned [AI Vision Release](https://github.com/antgroup/ai-vision/releases)
+that matches your deployment. Download its `install-aiv.sh` and check its
+SHA-256 against the `install-aiv.sh` entry in that release's `SHA256SUMS`.
+From the download directory, run the installer with the exact tag. For example:
+
+```sh
+sh ./install-aiv.sh --version v0.6.1 && export PATH="$HOME/.local/bin:$PATH" && aiv --version
+```
+
+<details>
+<summary>Download, verify and install the pinned v0.6.1 CLI in one command</summary>
+
+Copy the complete block into Bash or zsh. It downloads the installer from
+`v0.6.1`, checks its published SHA-256, and runs it after verification:
+
+```sh
+( installer=$(mktemp) || exit 1
+  trap 'rm -f "$installer"' EXIT
+  curl -fLsS https://github.com/antgroup/ai-vision/releases/download/v0.6.1/install-aiv.sh -o "$installer" &&
+  printf '%s  %s\n' 6cd8b7559cd3fb2cec6402814646f3bd47ed371b65d72eea8d29ceb34dbf1e7e "$installer" | shasum -a 256 -c - &&
+  sh "$installer" --repository antgroup/ai-vision --version v0.6.1
+) && export PATH="$HOME/.local/bin:$PATH" && aiv --version
+```
+
+On Linux with GNU coreutils, `sha256sum -c -` also verifies this checksum.
+Use the selected release's own installer and checksum when selecting another tag.
+
+</details>
+
+The published `v0.6.1` installer verifies the CLI archive and configures Bash
+or zsh for new terminals. The export above activates the default installation
+in the current terminal. For a custom directory or an existing CLI that
+comes first on PATH, see [shell setup](#make-aiv-available-in-new-terminals).
+
 ## Windows x64 remote client
 
 When a version includes `aiv-windows-x64.zip`, download it together with
@@ -382,19 +418,8 @@ source capability is not a release or platform-qualification claim.
 
 ## Register, connect and query entirely from the CLI
 
-Download `install-aiv.sh` from the versioned GitHub Release used by your
-deployment, then install and verify the client in the same terminal. Public
-product Releases are listed at [antgroup/ai-vision](https://github.com/antgroup/ai-vision/releases).
-
-```bash
-sh install-aiv.sh --version YOUR_RESOLVED_VERSIONED_TAG
-export PATH="$HOME/.local/bin:$PATH"
-command -v aiv
-aiv --version
-```
-
-Replace `YOUR_RESOLVED_VERSIONED_TAG` with the published version used by your
-deployment. `--version vX.Y.Z` pins a stable release; a versioned Daily tag is
+Install the CLI using the [Linux/macOS instructions](#install-on-linux-or-macos)
+or [Windows instructions](#windows-x64-remote-client). `--version vX.Y.Z` pins a stable release; a versioned Daily tag is
 `vX.Y.Z-daily.YYYYMMDD[.REVISION]`: the first accepted snapshot has no revision
 suffix, and later snapshots on that date use `.2`, `.3`, and so on. Resolve the
 `daily` Release's versioned-asset link first: the moving `daily` Release itself
@@ -403,12 +428,13 @@ has no CLI assets. Omitting
 was downloaded. `--version dev` remains a legacy rolling download path.
 Release installers verify SHA-256 and default to `~/.local/bin`; for
 `--install-dir`, use that stable directory and its printed export command.
-Current source installers also configure Bash and zsh startup files by default;
-`--no-modify-path` opts out. These changes apply only to installers containing
-the feature, not already published immutable assets. Older installers may only
-print PATH guidance. Complete the shell setup below in either case, including
-after a manual archive/source installation. A script cannot change its parent
-terminal's environment, so the one-time export above is still needed there.
+The current source installer checks that the staged CLI reports the requested
+numeric Stable, RC or Daily version before replacing an existing executable.
+It also puts the selected CLI first when an older binary shadows it. Published
+`v0.6.1` prints the staged version and configures Bash/zsh PATH. Older
+installers may only print PATH guidance. Use `--no-modify-path` with a
+supporting installer to opt out. Verify manual archive/source installations
+with the shell setup below, too.
 See the [CLI installation guide](https://aivision.mintlify.site/en/guides/install-cli)
 for platform downloads. Developers can also build with `make build`.
 
@@ -805,6 +831,20 @@ versioned Release**. Use an authenticated GitHub session when the selected
 Release requires access. Before replacing the CLI, check each selected asset's
 checksum and match the CLI version to the manifest. A missing channel is not
 permission to substitute Dev.
+
+On Linux and macOS, an `aiv` that supports `release prepare` can do this
+download and verification in one step:
+
+```sh
+aiv release prepare --version v0.6.1 --database ce
+./aiv-release-v0.6.1/aiv --version
+```
+
+Use `--database seekdb` for an existing seekdb deployment. The command accepts
+fixed public Stable, RC and Daily tags. It verifies the manifest identity and
+SHA-256 checksums, and writes the target CLI, manifest and matching variables to
+a new directory. Use `--output` to choose another new directory. Preparing
+these files leaves the installed CLI and the running deployment in place.
 
 Select one manifest for the whole stack. The public service packages are
 `frontend`, `backend`, `ingest-gateway`, `diagnosis`, and `data-backend`
