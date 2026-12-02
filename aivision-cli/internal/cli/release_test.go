@@ -28,6 +28,37 @@ func (assets releaseTransport) RoundTrip(req *http.Request) (*http.Response, err
 	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
 }
 
+func TestReleasePrepareVersionTags(t *testing.T) {
+	for _, test := range []struct {
+		tag      string
+		accepted bool
+	}{
+		{tag: "v0.6.2", accepted: true},
+		{tag: "v0.6.2-rc.1", accepted: true},
+		{tag: "v0.6.2-rc.0", accepted: true},
+		{tag: "0.6.2-beta.2", accepted: true},
+		{tag: "v0.6.2-preview-03.A", accepted: true},
+		{tag: "v0.6.2-daily.20280229", accepted: true},
+		{tag: "v0.6.2-daily.20280229.2", accepted: true},
+		{tag: "v0.6.2-daily.20260229"},
+		{tag: "v0.6.2-daily.20280229.1"},
+		{tag: "v0.6.2-daily.nodate"},
+		{tag: "v0.6.2-dev.20261202.2"},
+		{tag: "v0.6.2-preview..2"},
+		{tag: "daily"},
+		{tag: "dev"},
+		{tag: "latest"},
+	} {
+		t.Run(test.tag, func(t *testing.T) {
+			// An existing output stops valid tags before any network requests.
+			err := cmdRelease([]string{"prepare", "--version", test.tag, "--output", t.TempDir()})
+			if err == nil || strings.Contains(err.Error(), "already exists") != test.accepted {
+				t.Fatalf("expected tag acceptance %v, got %v", test.accepted, err)
+			}
+		})
+	}
+}
+
 func TestPrepareReleaseVerifiesBeforePublishing(t *testing.T) {
 	var archive bytes.Buffer
 	gz := gzip.NewWriter(&archive)
@@ -51,11 +82,13 @@ func TestPrepareReleaseVerifiesBeforePublishing(t *testing.T) {
 	const vars = "release-seekdb.vars.yaml"
 	const manifest = "release-manifest.json"
 	for _, test := range []struct {
-		name    string
-		change  func(releaseTransport)
-		wantErr string
+		name              string
+		change            func(releaseTransport)
+		wantErr           string
+		trailingSeparator bool
 	}{
 		{name: "valid kit"},
+		{name: "valid kit with trailing slash", trailingSeparator: true},
 		{name: "wrong hash", change: func(a releaseTransport) {
 			a[vars] = "corrupted"
 		}, wantErr: "SHA-256 mismatch"},
@@ -79,6 +112,9 @@ func TestPrepareReleaseVerifiesBeforePublishing(t *testing.T) {
 			}
 			work := t.TempDir()
 			dest := filepath.Join(work, "new directory")
+			if test.trailingSeparator {
+				dest += string(os.PathSeparator)
+			}
 			client := &http.Client{Transport: assets}
 			prepare := func() error {
 				return prepareRelease(client, "https://fixture.invalid/"+tag, tag, version, cli, vars, dest)

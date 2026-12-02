@@ -26,7 +26,11 @@ import (
 
 const officialReleaseRepository = "antgroup/ai-vision"
 
-var versionedReleaseTag = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*|-daily\.([0-9]{8})(\.([2-9]|[1-9][0-9]+))?)?$`)
+var (
+	// Match the publisher's formal version syntax. Daily and Dev use reserved suffixes.
+	versionedReleaseTag = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z]+)([.-][0-9A-Za-z]+)*)?$`)
+	dailyReleaseSuffix  = regexp.MustCompile(`^-daily\.([0-9]{8})(\.([2-9]|[1-9][0-9]+))?$`)
+)
 
 func cmdRelease(args []string) error {
 	if distribution.NativeOnly {
@@ -50,11 +54,15 @@ func cmdRelease(args []string) error {
 		return err
 	}
 	match := versionedReleaseTag.FindStringSubmatch(*tag)
-	if len(*tag) > 64 || match == nil || fs.NArg() != 0 {
+	if len(*tag) > 64 || match == nil || match[5] == "dev" || fs.NArg() != 0 {
 		return errors.New("pass a fixed release with --version, such as v0.6.1 or v0.6.2-rc.1")
 	}
-	if match[5] != "" {
-		date, err := time.Parse("20060102", match[5])
+	if match[5] == "daily" {
+		daily := dailyReleaseSuffix.FindStringSubmatch(match[4])
+		if daily == nil {
+			return errors.New("invalid Daily tag; use vX.Y.Z-daily.YYYYMMDD[.REVISION]")
+		}
+		date, err := time.Parse("20060102", daily[1])
 		if err != nil || date.Year() < 1 {
 			return errors.New("invalid Daily date")
 		}
@@ -110,6 +118,7 @@ func releaseArchive(system, arch string) (string, error) {
 }
 
 func prepareRelease(client *http.Client, base, tag, version, archive, vars, output string) error {
+	output = filepath.Clean(output)
 	if _, err := os.Lstat(output); !errors.Is(err, os.ErrNotExist) {
 		if err != nil {
 			return err
