@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -50,7 +51,7 @@ func cmdRelease(args []string) error {
 	fs := flag.NewFlagSet("release prepare", flag.ContinueOnError)
 	tag := fs.String("version", "", "published Stable, RC or Daily release tag")
 	database := fs.String("database", "ce", "datastore of the existing deployment: ce or seekdb")
-	baseVars := fs.String("base-vars", "", "original private deployment vars to include in upgrade.vars.yaml")
+	baseVars := fs.String("base-vars", "", "archive the original private vars for reference in original.vars.yaml")
 	output := fs.String("output", "", "new directory (default: aiv-release-<tag>)")
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -113,7 +114,10 @@ func cmdRelease(args []string) error {
 		return err
 	}
 	fmt.Printf("Verified %s in %s (%s, release-manifest.json and aiv).\n", canonicalTag, *output, vars)
-	fmt.Println("Use upgrade.vars.yaml with the original deployment selectors. After verifying the upgrade, inspect 'command -v aiv'.")
+	if *baseVars != "" {
+		fmt.Println("Archived the supplied private file as original.vars.yaml for reference.")
+	}
+	fmt.Println("Use the six release overrides in upgrade.vars.yaml with the original deployment selectors and saved state. After verifying the upgrade, inspect 'command -v aiv'.")
 	fmt.Println("For a manually installed CLI, run from the kit directory: sh ./install-prepared-cli.sh /absolute/path/to/aiv")
 	return nil
 }
@@ -178,8 +182,25 @@ func prepareRelease(client *http.Client, base, tag, version, archive, vars, base
 		return err
 	}
 	binaryHash := sha256.New()
-	if err := extractReleaseBinary(filepath.Join(stage, archive), filepath.Join(stage, "aiv"), binaryHash); err != nil {
+	binary := filepath.Join(stage, "aiv")
+	if err := extractReleaseBinary(filepath.Join(stage, archive), binary, binaryHash); err != nil {
 		return fmt.Errorf("extract release CLI: %w", err)
+	}
+	// The staged CLI runs gauge and cast before permanent installation.
+	// Check its own report against the already verified release manifest.
+	versionCtx, stop := context.WithTimeout(ctx, 30*time.Second)
+	defer stop()
+	cmd := exec.CommandContext(versionCtx, binary, "--version")
+	cmd.WaitDelay = time.Second
+	report, err := cmd.Output()
+	if versionCtx.Err() != nil {
+		return fmt.Errorf("verify staged CLI version: %w", versionCtx.Err())
+	}
+	if err != nil {
+		return fmt.Errorf("verify staged CLI version: %w", err)
+	}
+	if strings.TrimSuffix(string(report), "\n") != "aiv "+version {
+		return fmt.Errorf("staged CLI does not report aiv %s", version)
 	}
 	installer := strings.NewReplacer("@VERSION@", version, "@SHA256@", hex.EncodeToString(binaryHash.Sum(nil))).Replace(preparedInstaller)
 	if err := os.WriteFile(filepath.Join(stage, "install-prepared-cli.sh"), []byte(installer), 0600); err != nil {

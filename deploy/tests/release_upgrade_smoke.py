@@ -11,6 +11,7 @@ import uuid
 
 from seekdb_deploy_smoke import (
     CANDIDATE_PLATFORM, CONTAINER_VARS, IMAGE_VARS, Smoke, TraceCanary, database_config, deployment_values,
+    handle_termination,
 )
 
 
@@ -135,6 +136,7 @@ def main():
     parser.add_argument('--target-dir', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
+    handle_termination()
     args.out.mkdir(parents=True, exist_ok=True)
     summary = {'status': 'failed'}
     runtime = Path(tempfile.mkdtemp(prefix='aiv-release-upgrade-'))

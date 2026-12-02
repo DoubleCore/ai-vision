@@ -67,10 +67,19 @@ Use the selected release's own installer and checksum when selecting another tag
 
 </details>
 
-The published `v0.6.1` installer verifies the CLI archive and configures Bash
-or zsh for new terminals. The export above activates the default installation
-in the current terminal. For a custom directory or an existing CLI that
-comes first on PATH, see [shell setup](#make-aiv-available-in-new-terminals).
+The published `v0.6.1` installer verifies the CLI archive. Its shell setup
+may keep an older CLI first when `~/.local/bin` is already later in PATH.
+The export above applies only to the current terminal. **Open a new terminal**
+and check both values:
+
+```sh
+command -v aiv
+aiv --version
+```
+
+Expect the permanent installation path and `aiv 0.6.1` for this example.
+If a different CLI wins, put the desired directory first in the Bash or zsh
+[startup files](#make-aiv-available-in-new-terminals) and repeat the check.
 
 ## Windows x64 remote client
 
@@ -431,7 +440,7 @@ Release installers verify SHA-256 and default to `~/.local/bin`; for
 The current source installer checks that the staged CLI reports the requested
 numeric Stable, RC or Daily version before replacing an existing executable.
 It also puts the selected CLI first when an older binary shadows it. Published
-`v0.6.1` prints the staged version and configures Bash/zsh PATH. Older
+`v0.6.1` can leave the destination later in PATH in a fresh shell. Older
 installers may only print PATH guidance. Use `--no-modify-path` with a
 supporting installer to opt out. Verify manual archive/source installations
 with the shell setup below, too.
@@ -833,34 +842,43 @@ checksum and match the CLI version to the manifest. A missing channel is not
 permission to substitute Dev.
 
 On Linux and macOS, check `aiv release prepare --help` on the deployment host.
-If its help lists `--base-vars`, prepare the target kit using the command that
-matches the **original** deployment. For Docker installed with a direct
-`aiv cast` or `aiv cast --var …`, use:
+If its help lists `--base-vars`, prepare the release for the **existing**
+Docker deployment. For example, for an existing OceanBase CE installation:
 
 ```sh
 aiv release prepare --version v0.6.1 --database ce
 ```
 
-If the original command used a private vars file, supply that file:
+Use `--database seekdb` for seekdb. The target can be a fixed Stable, RC or
+Daily tag. Use `--output` to choose a fresh directory other than the default
+`aiv-release-v0.6.1/`. The kit includes the checksum-verified publisher vars,
+manifest and CLI. Preparation runs the staged CLI's `--version` and verifies
+its exact release version before making the kit available.
+
+For both original private-file and direct `cast` installations, the private
+`upgrade.vars.yaml` overlays just the five service image digests and
+`AIVISION_RELEASE_MANIFEST_BASE64`. With the original namespace and workdir
+the CLI reads the last cast's effective overrides from
+`<workdir>/<namespace>/state/vars.json`, including subsequent port changes and
+rotated database credentials. Verify this private state exists and belongs to
+the running instance before proceeding. If it is unavailable, first recover
+and verify the current deployment settings from the installation or backup.
+
+To archive the original input privately for reference, check that the flag's
+help mentions `original.vars.yaml`:
 
 ```sh
-aiv release prepare --version v0.6.1 --database ce --base-vars ./production.vars.yaml
+aiv release prepare --help 2>&1 | grep -F original.vars.yaml
 ```
 
-Use `--database seekdb` for an existing seekdb deployment. The target can be
-a fixed Stable, RC or Daily tag. Both forms write a fresh `aiv-release-v0.6.1/`
-directory. Use `--output` to choose a different new directory.
-`upgrade.vars.yaml` contains the five target service image digests and
-`AIVISION_RELEASE_MANIFEST_BASE64`. Supplying `--base-vars` also carries over
-the effective scalar settings from that file, including private database
-configuration. The CLI prints the target public image references. It writes
-the generated vars with mode 0600 inside the private kit directory. The kit
-also contains the verified original vars asset, manifest and target CLI.
+When that filename appears, you may add `--base-vars ./production.vars.yaml`.
+The kit preserves the input bytes in `original.vars.yaml` (0600). If the flag
+instead describes merging the file, omit it. Use only `upgrade.vars.yaml`
+with the existing installation.
 
-Older CLIs can use the target Release's checksums, CLI and vars assets directly.
-For existing deployments on this path, merge just the five service pins and
-manifest into a private copy of the original vars, or a new overlay for a
-direct `cast` installation. Preserve the original database settings.
+Older CLIs can use the target release's verified CLI and vars assets directly.
+Verify the staged CLI's `--version`, create a private six-key overlay from the
+release and use it with the original saved state and selectors.
 
 After checking the upgraded instance and a retained Trace, finish installing
 the target CLI. Inspect `command -v aiv` and confirm the permanent binary
@@ -914,7 +932,8 @@ the original namespace and workdir set in the environment:
 ```bash
 AIV_RELEASE_DIR="$PWD/aiv-release-v0.6.1"
 selectors=(--namespace "${AIV_NAMESPACE:?}" --workdir "${AIV_WORKDIR:?}")
-"$AIV_RELEASE_DIR/aiv" gauge "${selectors[@]}" --vars-file "$AIV_RELEASE_DIR/upgrade.vars.yaml"
+test -r "$AIV_WORKDIR/$AIV_NAMESPACE/state/vars.json" &&
+"$AIV_RELEASE_DIR/aiv" gauge "${selectors[@]}" --vars-file "$AIV_RELEASE_DIR/upgrade.vars.yaml" &&
 "$AIV_RELEASE_DIR/aiv" cast "${selectors[@]}" --vars-file "$AIV_RELEASE_DIR/upgrade.vars.yaml"
 ```
 

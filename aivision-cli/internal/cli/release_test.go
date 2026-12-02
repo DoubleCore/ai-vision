@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/antgroup/ai-vision/aivision-cli/internal/deploy/components"
+	"github.com/antgroup/ai-vision/aivision-cli/internal/deploy/runtime"
 	"gopkg.in/yaml.v3"
 )
 
@@ -65,11 +66,11 @@ func TestReleasePrepareVersionTags(t *testing.T) {
 	}
 }
 
-func TestPrepareReleaseVerifiesBeforePublishing(t *testing.T) {
+func fixtureCLIArchive(t *testing.T, exe string) string {
+	t.Helper()
 	var archive bytes.Buffer
 	gz := gzip.NewWriter(&archive)
 	tw := tar.NewWriter(gz)
-	exe := "fixture binary"
 	if err := tw.WriteHeader(&tar.Header{Name: "aiv", Mode: 0755, Size: int64(len(exe))}); err != nil {
 		t.Fatal(err)
 	}
@@ -82,6 +83,12 @@ func TestPrepareReleaseVerifiesBeforePublishing(t *testing.T) {
 	if err := gz.Close(); err != nil {
 		t.Fatal(err)
 	}
+	return archive.String()
+}
+
+func TestPrepareReleaseVerifiesBeforePublishing(t *testing.T) {
+	const exe = "#!/bin/sh\n[ \"$1\" = --version ] && echo 'aiv 0.6.2-rc.2'\n"
+	archive := fixtureCLIArchive(t, exe)
 	const tag = "v0.6.2-rc.2"
 	const version = "0.6.2-rc.2"
 	const cli = "aiv-linux-x64.tar.gz"
@@ -102,6 +109,14 @@ func TestPrepareReleaseVerifiesBeforePublishing(t *testing.T) {
 			a[manifest] = strings.Replace(a[manifest], "rc.2", "rc.3", 1)
 			a["SHA256SUMS"] = makeReleaseChecksums(a)
 		}, wantErr: "manifest does not identify"},
+		{name: "verified archive reports the wrong version", change: func(a releaseTransport) {
+			a[cli] = fixtureCLIArchive(t, "#!/bin/sh\necho 'aiv 0.6.1'\n")
+			a["SHA256SUMS"] = makeReleaseChecksums(a)
+		}, wantErr: "staged CLI does not report aiv 0.6.2-rc.2"},
+		{name: "verified archive cannot execute", change: func(a releaseTransport) {
+			a[cli] = fixtureCLIArchive(t, "not a host executable")
+			a["SHA256SUMS"] = makeReleaseChecksums(a)
+		}, wantErr: "verify staged CLI version"},
 		{name: "missing archive", change: func(a releaseTransport) {
 			delete(a, cli)
 		}, wantErr: "HTTP 404"},
@@ -120,7 +135,7 @@ func TestPrepareReleaseVerifiesBeforePublishing(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			metadata, pins := testReleaseVars(t, tag, version)
-			assets := releaseTransport{manifest: metadata, vars: pins, cli: archive.String()}
+			assets := releaseTransport{manifest: metadata, vars: pins, cli: archive}
 			assets["SHA256SUMS"] = makeReleaseChecksums(assets)
 			if test.change != nil {
 				test.change(assets)
@@ -196,7 +211,7 @@ func testReleaseVars(t *testing.T, tag, version string) (string, string) {
 	return string(manifest), string(data)
 }
 
-func TestUpgradeVarsPreservePrivateSettings(t *testing.T) {
+func TestUpgradeVarsPreserveEffectiveSavedSettings(t *testing.T) {
 	stage := t.TempDir()
 	manifest, pins := testReleaseVars(t, "v1.2.0", "1.2.0")
 	write := func(name, value string) string {
@@ -209,17 +224,42 @@ func TestUpgradeVarsPreservePrivateSettings(t *testing.T) {
 	}
 	write("release-manifest.json", manifest)
 	write("official.yaml", strings.Replace(pins, "FE_IMAGE:", "FRONTEND_IMAGE:", 1))
-	const private = "FRONTEND_IMAGE: private/old\nFE_IMAGE: old\nOB_IMAGE: private/db\nDATABASE_BACKEND: seekdb\nOB_TENANT_PASSWORD: 'secret: 42'\nEXTERNAL: true\n"
+	const private = "# original configuration\nFE_PORT: 5174\nFRONTEND_IMAGE: private/old\nFE_IMAGE: old\nOB_IMAGE: private/db\nDATABASE_BACKEND: seekdb\nOB_TENANT_PASSWORD: 'secret: 42'\nEXTERNAL: true\n"
 	base := write("private.yaml", private)
 	preview, err := writeUpgradeVars(stage, "official.yaml", base)
 	if err != nil {
 		t.Fatal(err)
 	}
-	merged, err := loadVarsFile(filepath.Join(stage, "upgrade.vars.yaml"))
-	if err != nil || merged["FRONTEND_IMAGE"] != "" || !strings.HasPrefix(merged["FE_IMAGE"], "ghcr.io/") ||
-		merged["OB_IMAGE"] != "private/db" || merged["DATABASE_BACKEND"] != "seekdb" ||
-		merged["OB_TENANT_PASSWORD"] != "secret: 42" || merged["EXTERNAL"] != "true" {
-		t.Fatalf("private settings or release pin missing (%v)", err)
+	overlay := filepath.Join(stage, "upgrade.vars.yaml")
+	overrides, err := loadVarsFile(overlay)
+	if err != nil || len(overrides) != 6 || overrides[releaseManifestVar] == "" || !strings.HasPrefix(overrides["FE_IMAGE"], "ghcr.io/") {
+		t.Fatalf("expected five release pins and the manifest: %v", err)
+	}
+	g := &globalOpts{file: "../../blueprints/aivision.yaml", namespace: "existing", workdir: t.TempDir(), varsFile: overlay}
+	saved := map[string]string{
+		"NATIVE_PYTHON_RUNTIME": "true", "FE_PORT": "5175", "OB_TENANT_PASSWORD": "rotated",
+		"OB_BACKEND": "seekdb", "FRONTEND_IMAGE": "old/image",
+	}
+	if err := runtime.NewState(g.workdir, g.namespace).SaveVars(saved); err != nil {
+		t.Fatal(err)
+	}
+	app, err := buildApp(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app.Overrides["FE_PORT"] != "5175" || app.Overrides["OB_TENANT_PASSWORD"] != "rotated" ||
+		app.Overrides["OB_BACKEND"] != "seekdb" || app.Overrides["FE_IMAGE"] != overrides["FE_IMAGE"] {
+		t.Fatal("the upgrade must retain effective settings and only replace the release pins")
+	}
+	if _, found := app.Overrides["EXTERNAL"]; found {
+		t.Fatal("an obsolete private-file override was restored")
+	}
+	snapshot := filepath.Join(stage, "original.vars.yaml")
+	if got, err := os.ReadFile(snapshot); err != nil || string(got) != private {
+		t.Fatalf("private reference did not preserve the input: %v", err)
+	}
+	if info, err := os.Stat(snapshot); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("expected a 0600 private reference: %v", err)
 	}
 	if saved, err := os.ReadFile(base); err != nil || string(saved) != private {
 		t.Fatalf("original private vars changed: %v", err)
@@ -261,6 +301,26 @@ func TestPreparedCLIInstaller(t *testing.T) {
 	if out, err := run(shadow+":"+bin, executable); err == nil || !strings.Contains(out, filepath.Join(shadow, "aiv")) {
 		t.Fatalf("shadowed destination was not diagnosed: %s (%v)", out, err)
 	}
+	outside := filepath.Join(t.TempDir(), "aiv")
+	write(outside, old)
+	hardLinkDir := t.TempDir()
+	if err := os.Link(executable, filepath.Join(hardLinkDir, "aiv")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ search, destination string }{
+		{t.TempDir(), outside}, {hardLinkDir + ":" + bin, executable},
+	} {
+		if out, err := run(tc.search, tc.destination); err == nil {
+			t.Fatalf("unexpected install success: %s", out)
+		}
+		if before, err := os.ReadFile(tc.destination); err != nil || string(before) != old {
+			t.Fatal("a failed installation replaced the original executable")
+		}
+		backups, _ := filepath.Glob(filepath.Join(filepath.Dir(tc.destination), ".aiv-install.*"))
+		if len(backups) != 0 {
+			t.Fatal("a path mismatch must be rejected before staging")
+		}
+	}
 	if out, err := run(bin, "--check", executable); err == nil || !strings.Contains(out, "0.5.0") {
 		t.Fatalf("old version passed verification: %s (%v)", out, err)
 	}
@@ -281,6 +341,18 @@ func TestPreparedCLIInstaller(t *testing.T) {
 	if out, err := run(bin, executable); err == nil || !strings.Contains(out, "SHA-256") {
 		t.Fatalf("tampered staged CLI accepted: %s (%v)", out, err)
 	}
+	// An executable can run successfully under its staging name but fail
+	// at the permanent destination. Restore the original in that case.
+	const failsAfterRename = "#!/bin/sh\ncase \"$0\" in */.aiv-install.*/aiv) echo 'aiv 0.6.1';; *) exit 1;; esac\n"
+	write(script, strings.NewReplacer("@VERSION@", "0.6.1", "@SHA256@", fmt.Sprintf("%x", sha256.Sum256([]byte(failsAfterRename)))).Replace(preparedInstaller))
+	write(filepath.Join(kit, "aiv"), failsAfterRename)
+	if out, err := run(bin, executable); err == nil || !strings.Contains(out, "reverted") {
+		t.Fatalf("expected rollback on verification failure: %s (%v)", out, err)
+	}
+	if got, err := os.ReadFile(executable); err != nil || string(got) != target {
+		t.Fatal("failed verification left the replacement in place")
+	}
+
 }
 
 func makeReleaseChecksums(assets releaseTransport) string {

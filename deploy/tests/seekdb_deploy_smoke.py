@@ -115,6 +115,12 @@ def ports():
             sock.close()
 
 
+def handle_termination():
+    def interrupted(signum, _frame):
+        raise InterruptedError(f'interrupted by signal {signum}')
+    signal.signal(signal.SIGTERM, interrupted)
+
+
 def deployment_values(namespace, backend, database):
     values = dict(ports(), **database, NAMESPACE=namespace, OB_BACKEND=backend, OB_MANAGED='true', IMAGE_PULL='missing',
                   DOCKER_NETWORK=namespace + '-net', BIND_ADDR='127.0.0.1', PUBLIC_HOST='127.0.0.1',
@@ -892,9 +898,7 @@ def main():
         parser.error('--baseline-aiv cannot be combined with --require-pinned-images')
     if args.require_pinned_images and (not args.aiv or not args.aiv.is_file() or not os.access(args.aiv, os.X_OK)):
         parser.error('--require-pinned-images requires --aiv pointing to an executable release candidate')
-    def interrupted(signum, _frame):
-        raise InterruptedError(f'interrupted by signal {signum}')
-    signal.signal(signal.SIGTERM, interrupted)
+    handle_termination()
     cli_source = Path(__file__).resolve().parents[2] / 'aivision-cli'
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)

@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -23,13 +24,8 @@ const releaseManifestVar = "AIVISION_RELEASE_MANIFEST_BASE64"
 
 // Use the deployment parser's scalar conversion and reject trailing documents
 // when writing a new private file; silently dropping one could discard settings.
-func readUpgradeVars(path string) (map[string]string, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	decoder := yaml.NewDecoder(file)
+func readUpgradeVars(path string, data []byte) (map[string]string, error) {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	var values map[string]any
 	if err := decoder.Decode(&values); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("%s must contain a flat YAML mapping with unique keys", path)
@@ -41,17 +37,29 @@ func readUpgradeVars(path string) (map[string]string, error) {
 }
 
 func writeUpgradeVars(stage, officialVars, baseVars string) ([]string, error) {
-	release, err := readUpgradeVars(filepath.Join(stage, officialVars))
+	asset, err := os.ReadFile(filepath.Join(stage, officialVars))
 	if err != nil {
 		return nil, err
 	}
-	merged := map[string]string{}
+	release, err := readUpgradeVars(officialVars, asset)
+	if err != nil {
+		return nil, err
+	}
+	// A vars file overrides the last cast's saved settings. A previously used
+	// private file may predate later overrides or credential rotations.
 	if baseVars != "" {
-		merged, err = readUpgradeVars(baseVars)
+		data, err := os.ReadFile(baseVars)
 		if err != nil {
 			return nil, fmt.Errorf("read --base-vars: %w", err)
 		}
+		if _, err := readUpgradeVars(baseVars, data); err != nil {
+			return nil, fmt.Errorf("read --base-vars: %w", err)
+		}
+		if err := os.WriteFile(filepath.Join(stage, "original.vars.yaml"), data, 0600); err != nil {
+			return nil, err
+		}
 	}
+	overlay := map[string]string{}
 	manifest, err := os.ReadFile(filepath.Join(stage, "release-manifest.json"))
 	if err != nil {
 		return nil, err
@@ -83,14 +91,12 @@ func writeUpgradeVars(stage, officialVars, baseVars string) ([]string, error) {
 		if _, err := hex.DecodeString(digest); err != nil {
 			return nil, fmt.Errorf("invalid image digest for %s", key)
 		}
-		// Emit keys understood by older CLIs too. Remove a prior role alias
-		// because it would otherwise take precedence over the new pin.
-		delete(merged, roleKey)
-		merged[key] = pin
+		// Emit keys understood by older CLIs too.
+		overlay[key] = pin
 		pins = append(pins, key+"="+pin)
 	}
-	merged[releaseManifestVar] = release[releaseManifestVar]
-	data, err := yaml.Marshal(merged)
+	overlay[releaseManifestVar] = release[releaseManifestVar]
+	data, err := yaml.Marshal(overlay)
 	if err != nil {
 		return nil, err
 	}
