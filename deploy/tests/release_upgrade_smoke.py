@@ -1,0 +1,158 @@
+"""Verify a saved-state Docker upgrade using two checksum-verified Stable seekdb kits."""
+
+import argparse
+import base64
+import json
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import uuid
+
+from seekdb_deploy_smoke import (
+    CANDIDATE_PLATFORM, CONTAINER_VARS, IMAGE_VARS, Smoke, TraceCanary, database_config, deployment_values,
+)
+
+
+def seekdb_release(kit, version):
+    manifest = json.loads((kit / 'release-manifest.json').read_text())
+    if (manifest['source_repository'], manifest['channel'], manifest['release_tag'], manifest['product_version']) != (
+            'antgroup/ai-vision', 'stable', 'v' + version, version):
+        raise ValueError('expected public Stable v' + version)
+    # The publisher writes each public variable as a single JSON string scalar.
+    values = {}
+    for line in (kit / 'release-seekdb.vars.yaml').read_text().splitlines():
+        if line.strip() and not line.lstrip().startswith('#'):
+            key, _, encoded = line.partition(':')
+            values[key] = json.loads(encoded)
+    if set(values) != {*IMAGE_VARS.values(), 'OB_BACKEND', 'OB_IMAGE', 'AIVISION_RELEASE_MANIFEST_BASE64'}:
+        raise ValueError('unexpected seekdb release variables')
+    if (set(values[k] for k in IMAGE_VARS.values()) != set(manifest['images'].values())
+            or values['OB_BACKEND'] != 'seekdb' or values['OB_IMAGE'] != manifest['databases']['seekdb']
+            or json.loads(base64.b64decode(values['AIVISION_RELEASE_MANIFEST_BASE64'], validate=True)) != manifest):
+        raise ValueError('seekdb release variables differ from the public manifest')
+    return values
+
+
+def run(baseline_dir, target_dir, runtime, summary):
+    before = seekdb_release(baseline_dir, '0.6.0')
+    after = seekdb_release(target_dir, '0.6.1')
+    if before['OB_IMAGE'] != after['OB_IMAGE']:
+        raise ValueError('this saved-state scenario requires the original seekdb image')
+    upgrade_vars = target_dir / 'upgrade.vars.yaml'
+    # A public kit for a saved-state upgrade must contain only the target
+    # service pins and release identity. Never accept a host/volume override.
+    expected = {key: after[key] for key in (*IMAGE_VARS.values(), 'AIVISION_RELEASE_MANIFEST_BASE64')}
+    lines = upgrade_vars.read_text().splitlines()
+    if sorted(lines) != sorted(f'{key}: {value}' for key, value in expected.items()):
+        raise ValueError('expected saved-state upgrade.vars.yaml with only the target release pins and identity')
+
+    namespace = 'aiv-release-upgrade-' + uuid.uuid4().hex[:12]
+    database, volumes = database_config('seekdb', namespace)
+    values = deployment_values(namespace, 'seekdb', database)
+    values.update(before)
+    logs = runtime / 'logs'
+    logs.mkdir()
+    smoke = Smoke(logs, runtime, values)
+    summary.update(namespace=namespace, backend='seekdb')
+    baseline, target = str(baseline_dir / 'aiv'), str(target_dir / 'aiv')
+    original = ['--namespace', namespace, '--workdir', str(runtime / 'work')]
+    upgrade = ['--target', 'docker', *original, '--vars-file', str(upgrade_vars)]
+    server = smoke.run('docker-platform', ['docker', 'version', '--format', '{{.Server.Os}}/{{.Server.Arch}}'])
+    summary['docker_platform'] = server.stdout.strip()
+    if summary['docker_platform'] != CANDIDATE_PLATFORM:
+        raise ValueError('expected native linux/amd64 Docker')
+    for cli, version in [(baseline, '0.6.0'), (target, '0.6.1')]:
+        if smoke.run('cli-' + version, [cli, '--version']).stdout.strip() != 'aiv ' + version:
+            raise ValueError('unexpected CLI version in staged release')
+
+    names = [values[key] for key in CONTAINER_VARS] + [values['OB_CONTAINER'] + '-initialize']
+    networks = [values['DOCKER_NETWORK'], values['OB_CONTAINER'] + '-initialize-net']
+    for kind, resources in [('container', names), ('volume', volumes), ('network', networks)]:
+        for name in resources:
+            result = smoke.run('check-absent-' + name, ['docker', kind, 'inspect', name], check=False)
+            if result.returncode == 0 or not re.search(r'no such|not found', result.stdout, re.I):
+                raise RuntimeError('cannot establish absence of ' + kind + ' ' + name)
+
+    original_env = {'AIV_VAR_' + key: value for key, value in values.items()}
+    try:
+        smoke.run('create-network', ['docker', 'network', 'create', '--label',
+                  'aivision.deploy-smoke=' + namespace, values['DOCKER_NETWORK']])
+        for path in ('logs/be-runtime', 'logs/agentlens', 'state/signoz-metastore'):
+            (runtime / 'work' / namespace / path).mkdir(parents=True)
+        # First install uses environment and a flag with no private variables file.
+        smoke.env.update(original_env)
+        smoke.run('cast-baseline', [baseline, 'cast', *original, '--var', 'OB_BACKEND=seekdb'], timeout=1200)
+        for key in original_env:
+            del smoke.env[key]
+        summary['initial_health'] = smoke.healthy([baseline, 'status', *original], 'initial-status')
+        summary['initial_images'] = smoke.images('initial-images', require_pinned=True)
+        trace = TraceCanary(smoke, namespace)
+        trace.ingest()
+        user = trace.management('/api/v1/auth/me')['user']['user_uuid']
+        summary['initial_trace'] = trace.read()
+        summary['initial_version'] = trace.version()
+        summary['initial_identity'] = smoke.database_identity('initial')
+
+        smoke.run('target-status', [target, 'status', *upgrade])
+        smoke.run('target-gauge', [target, 'gauge', *upgrade], timeout=300)
+        smoke.run('cast-target', [target, 'cast', *upgrade], timeout=1200)
+        values.update(after)
+        summary['target_health'] = smoke.healthy([target, 'status', '--target', 'docker', *original], 'upgraded-status')
+        summary['target_images'] = smoke.images('target-images', require_pinned=True)
+        summary['target_version'] = trace.version()
+        summary['target_identity'] = smoke.database_identity('target')
+        summary['retained_trace'] = trace.read()
+        if summary['initial_identity'] != summary['target_identity'] or summary['initial_trace'] != summary['retained_trace']:
+            raise AssertionError('organization, database volume, or saved trace changed across the upgrade')
+        if not user or trace.management('/api/v1/auth/me')['user']['user_uuid'] != user:
+            raise AssertionError('the original authenticated account was lost across the upgrade')
+        summary['original_user_session_retained'] = True
+        # The second trace must use the old Agent token and Space key.
+        new_trace = TraceCanary(smoke, namespace + '-after')
+        new_trace.ingest_token, new_trace.basic = trace.ingest_token, trace.basic
+        new_trace.write_trace()
+        summary['new_trace'] = new_trace.read()
+    except Exception as error:
+        # Only report sanitized messages from this fixture's failing command.
+        failure = smoke.sanitize(error)
+        failed_log = re.search(r'; see ([\w.-]+\.log)$', failure)
+        if failed_log:
+            summary['failed_command_tail'] = (logs / failed_log[1]).read_text().splitlines()[-12:]
+        raise RuntimeError(failure) from error
+    finally:
+        # Even a partial first cast may lack persisted overrides.
+        smoke.env.update(original_env)
+        summary['cleanup_errors'] = smoke.cleanup(
+            [baseline, 'destroy', *original, '--purge', '-y'], names, volumes, networks)
+    if summary['cleanup_errors']:
+        raise RuntimeError('fixture cleanup did not complete')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--baseline-dir', type=Path, required=True)
+    parser.add_argument('--target-dir', type=Path, required=True)
+    parser.add_argument('--out', type=Path, required=True)
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    summary = {'status': 'failed'}
+    runtime = Path(tempfile.mkdtemp(prefix='aiv-release-upgrade-'))
+    try:
+        run(args.baseline_dir.resolve(), args.target_dir.resolve(), runtime, summary)
+        summary['status'] = 'passed'
+    except Exception as error:
+        summary['error'] = str(error)
+    finally:
+        try:
+            shutil.rmtree(runtime)
+        except OSError as error:
+            summary.update(status='failed', cleanup_error=str(error))
+        evidence = json.dumps(summary, indent=2)
+        (args.out / 'summary.json').write_text(evidence + '\n')
+        print(evidence)
+    return 0 if summary['status'] == 'passed' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

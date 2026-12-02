@@ -90,8 +90,12 @@ func cmdRelease(args []string) error {
 	if *output == "" {
 		*output = "aiv-release-" + canonicalTag
 	}
+	// Bound time to first response while allowing slower asset bodies to use
+	// the remaining time budget for the complete release kit.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 30 * time.Second
 	client := &http.Client{
-		Timeout: 2 * time.Minute,
+		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			switch req.URL.Host {
 			case "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com":
@@ -137,7 +141,7 @@ func prepareRelease(client *http.Client, base, tag, version, archive, vars, base
 		return err
 	}
 	defer os.RemoveAll(stage)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 	const manifest = "release-manifest.json"
 	const checksums = "SHA256SUMS"
