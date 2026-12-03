@@ -9,12 +9,12 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
-
-	"go.opentelemetry.io/collector/config/configopaque"
 )
 
 // We should avoid that users unknowingly use a vulnerable TLS version.
@@ -25,114 +25,6 @@ const defaultMinTLSVersion = tls.VersionTLS12
 const defaultMaxTLSVersion = 0
 
 var systemCertPool = x509.SystemCertPool
-
-// Config exposes the common client and server TLS configurations.
-// Note: Since there isn't anything specific to a server connection. Components
-// with server connections should use Config.
-type Config struct {
-	// Path to the CA cert. For a client this verifies the server certificate.
-	// For a server this verifies client certificates. If empty uses system root CA.
-	// (optional)
-	CAFile string `mapstructure:"ca_file"`
-
-	// In memory PEM encoded cert. (optional)
-	CAPem configopaque.String `mapstructure:"ca_pem"`
-
-	// If true, load system CA certificates pool in addition to the certificates
-	// configured in this struct.
-	IncludeSystemCACertsPool bool `mapstructure:"include_system_ca_certs_pool"`
-
-	// Path to the TLS cert to use for TLS required connections. (optional)
-	CertFile string `mapstructure:"cert_file"`
-
-	// In memory PEM encoded TLS cert to use for TLS required connections. (optional)
-	CertPem configopaque.String `mapstructure:"cert_pem"`
-
-	// Path to the TLS key to use for TLS required connections. (optional)
-	KeyFile string `mapstructure:"key_file"`
-
-	// In memory PEM encoded TLS key to use for TLS required connections. (optional)
-	KeyPem configopaque.String `mapstructure:"key_pem"`
-
-	// MinVersion sets the minimum TLS version that is acceptable.
-	// If not set, TLS 1.2 will be used. (optional)
-	MinVersion string `mapstructure:"min_version"`
-
-	// MaxVersion sets the maximum TLS version that is acceptable.
-	// If not set, refer to crypto/tls for defaults. (optional)
-	MaxVersion string `mapstructure:"max_version"`
-
-	// CipherSuites is a list of TLS cipher suites that the TLS transport can use.
-	// If left blank, a safe default list is used.
-	// See https://go.dev/src/crypto/tls/cipher_suites.go for a list of supported cipher suites.
-	CipherSuites []string `mapstructure:"cipher_suites"`
-
-	// ReloadInterval specifies the duration after which the certificate will be reloaded
-	// If not set, it will never be reloaded (optional)
-	ReloadInterval time.Duration `mapstructure:"reload_interval"`
-}
-
-// NewDefaultConfig creates a new TLSSetting with any default values set.
-func NewDefaultConfig() Config {
-	return Config{}
-}
-
-// ClientConfig contains TLS configurations that are specific to client
-// connections in addition to the common configurations. This should be used by
-// components configuring TLS client connections.
-type ClientConfig struct {
-	// squash ensures fields are correctly decoded in embedded struct.
-	Config `mapstructure:",squash"`
-
-	// These are config options specific to client connections.
-
-	// In gRPC when set to true, this is used to disable the client transport security.
-	// See https://godoc.org/google.golang.org/grpc#WithInsecure.
-	// In HTTP, this disables verifying the server's certificate chain and host name
-	// (InsecureSkipVerify in the tls Config). Please refer to
-	// https://godoc.org/crypto/tls#Config for more information.
-	// (optional, default false)
-	Insecure bool `mapstructure:"insecure"`
-	// InsecureSkipVerify will enable TLS but not verify the certificate.
-	InsecureSkipVerify bool `mapstructure:"insecure_skip_verify"`
-	// ServerName requested by client for virtual hosting.
-	// This sets the ServerName in the TLSConfig. Please refer to
-	// https://godoc.org/crypto/tls#Config for more information. (optional)
-	ServerName string `mapstructure:"server_name_override"`
-}
-
-// NewDefaultClientConfig creates a new TLSClientSetting with any default values set.
-func NewDefaultClientConfig() ClientConfig {
-	return ClientConfig{
-		Config: NewDefaultConfig(),
-	}
-}
-
-// ServerConfig contains TLS configurations that are specific to server
-// connections in addition to the common configurations. This should be used by
-// components configuring TLS server connections.
-type ServerConfig struct {
-	// squash ensures fields are correctly decoded in embedded struct.
-	Config `mapstructure:",squash"`
-
-	// These are config options specific to server connections.
-
-	// Path to the TLS cert to use by the server to verify a client certificate. (optional)
-	// This sets the ClientCAs and ClientAuth to RequireAndVerifyClientCert in the TLSConfig. Please refer to
-	// https://godoc.org/crypto/tls#Config for more information. (optional)
-	ClientCAFile string `mapstructure:"client_ca_file"`
-
-	// Reload the ClientCAs file when it is modified
-	// (optional, default false)
-	ReloadClientCAFile bool `mapstructure:"client_ca_file_reload"`
-}
-
-// NewDefaultServerConfig creates a new TLSServerSetting with any default values set.
-func NewDefaultServerConfig() ServerConfig {
-	return ServerConfig{
-		Config: NewDefaultConfig(),
-	}
-}
 
 // certReloader is a wrapper object for certificate reloading
 // Its GetCertificate method will either return the current certificate or reload from disk
@@ -181,7 +73,22 @@ func (r *certReloader) GetCertificate() (*tls.Certificate, error) {
 
 func (c Config) Validate() error {
 	if c.hasCAFile() && c.hasCAPem() {
-		return fmt.Errorf("provide either a CA file or the PEM-encoded string, but not both")
+		return errors.New("provide either a CA file or the PEM-encoded string, but not both")
+	}
+
+	// Ensure certificate is not set using both file and PEM
+	if c.hasCertFile() && c.hasCertPem() {
+		return errors.New("provide either certificate file or PEM, but not both")
+	}
+
+	// Ensure key is not set using both file and PEM
+	if c.hasKeyFile() && c.hasKeyPem() {
+		return errors.New("provide either key file or PEM, but not both")
+	}
+
+	// Fail if only one of cert/key is provided (mismatch case)
+	if c.hasCert() != c.hasKey() {
+		return errors.New("TLS configuration must include both certificate and key (CertFile/CertPem and KeyFile/KeyPem)")
 	}
 
 	minTLS, err := convertVersion(c.MinVersion, defaultMinTLSVersion)
@@ -198,6 +105,16 @@ func (c Config) Validate() error {
 		return errors.New("invalid TLS configuration: min_version cannot be greater than max_version")
 	}
 
+	return nil
+}
+
+func (c ServerConfig) Validate() error {
+	// For servers, both certificate and key are required:
+	// - If both are missing, error.
+	// - If only one is provided (mismatch), error.
+	if !c.hasCert() && !c.hasKey() {
+		return errors.New("TLS configuration must include both certificate and key for server connections")
+	}
 	return nil
 }
 
@@ -229,9 +146,26 @@ func (c Config) loadTLSConfig() (*tls.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid TLS max_version: %w", err)
 	}
-	cipherSuites, err := convertCipherSuites(c.CipherSuites)
+	cipherSuites, err := convertCipherSuites(c.CipherSuites, c.IncludeInsecureCipherSuites)
 	if err != nil {
 		return nil, err
+	}
+
+	allowedCurves := slices.Collect(maps.Values(tlsCurveTypes))
+	curvePreferences := make([]tls.CurveID, 0, len(c.CurvePreferences))
+	for _, curve := range c.CurvePreferences {
+		curveID, ok := tlsCurveTypes[curve]
+		if !ok {
+			return nil, fmt.Errorf("invalid curve type: %s. Expected values are %s", curve, allowedCurves)
+		}
+		curvePreferences = append(curvePreferences, curveID)
+	}
+
+	// If no curve preferences were explicitly specified in the configuration, use
+	// the ones we allow. This helps in particular with FIPS builds where not all curves
+	// are allowed.
+	if len(curvePreferences) == 0 {
+		curvePreferences = allowedCurves
 	}
 
 	return &tls.Config{
@@ -241,15 +175,25 @@ func (c Config) loadTLSConfig() (*tls.Config, error) {
 		MinVersion:           minTLS,
 		MaxVersion:           maxTLS,
 		CipherSuites:         cipherSuites,
+		CurvePreferences:     curvePreferences,
 	}, nil
 }
 
-func convertCipherSuites(cipherSuites []string) ([]uint16, error) {
+func convertCipherSuites(cipherSuites []string, includeInsecure bool) ([]uint16, error) {
 	var result []uint16
 	var errs []error
+
+	// Get all available cipher suites (secure ones)
+	availableSuites := tls.CipherSuites()
+
+	// If insecure cipher suites are enabled, also include them
+	if includeInsecure {
+		availableSuites = append(availableSuites, tls.InsecureCipherSuites()...)
+	}
+
 	for _, suite := range cipherSuites {
 		found := false
-		for _, supported := range tls.CipherSuites() {
+		for _, supported := range availableSuites {
 			if suite == supported.Name {
 				result = append(result, supported.ID)
 				found = true
@@ -271,7 +215,7 @@ func (c Config) loadCACertPool() (*x509.CertPool, error) {
 
 	switch {
 	case c.hasCAFile() && c.hasCAPem():
-		return nil, fmt.Errorf("failed to load CA CertPool: provide either a CA file or the PEM-encoded string, but not both")
+		return nil, errors.New("failed to load CA CertPool: provide either a CA file or the PEM-encoded string, but not both")
 	case c.hasCAFile():
 		// Set up user specified truststore from file
 		certPool, err = c.loadCertFile(c.CAFile)
@@ -310,7 +254,7 @@ func (c Config) loadCertPem(certPem []byte) (*x509.CertPool, error) {
 		}
 	}
 	if !certPool.AppendCertsFromPEM(certPem) {
-		return nil, fmt.Errorf("failed to parse cert")
+		return nil, errors.New("failed to parse cert")
 	}
 	return certPool, nil
 }
@@ -318,13 +262,13 @@ func (c Config) loadCertPem(certPem []byte) (*x509.CertPool, error) {
 func (c Config) loadCertificate() (tls.Certificate, error) {
 	switch {
 	case c.hasCert() != c.hasKey():
-		return tls.Certificate{}, fmt.Errorf("for auth via TLS, provide both certificate and key, or neither")
+		return tls.Certificate{}, errors.New("for auth via TLS, provide both certificate and key, or neither")
 	case !c.hasCert() && !c.hasKey():
 		return tls.Certificate{}, nil
 	case c.hasCertFile() && c.hasCertPem():
-		return tls.Certificate{}, fmt.Errorf("for auth via TLS, provide either a certificate or the PEM-encoded string, but not both")
+		return tls.Certificate{}, errors.New("for auth via TLS, provide either a certificate or the PEM-encoded string, but not both")
 	case c.hasKeyFile() && c.hasKeyPem():
-		return tls.Certificate{}, fmt.Errorf("for auth via TLS, provide either a key or the PEM-encoded string, but not both")
+		return tls.Certificate{}, errors.New("for auth via TLS, provide either a key or the PEM-encoded string, but not both")
 	}
 
 	var certPem, keyPem []byte
@@ -347,11 +291,18 @@ func (c Config) loadCertificate() (tls.Certificate, error) {
 		keyPem = []byte(c.KeyPem)
 	}
 
-	certificate, err := tls.X509KeyPair(certPem, keyPem)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("failed to load TLS cert and key PEMs: %w", err)
+	if c.TPMConfig.Enabled {
+		certificate, errTPM := c.TPMConfig.tpmCertificate(keyPem, certPem, openTPM(c.TPMConfig.Path))
+		if errTPM != nil {
+			return tls.Certificate{}, fmt.Errorf("failed to load private key from TPM: %w", errTPM)
+		}
+		return certificate, nil
 	}
 
+	certificate, errKeyPair := tls.X509KeyPair(certPem, keyPem)
+	if errKeyPair != nil {
+		return tls.Certificate{}, fmt.Errorf("failed to load TLS cert and key PEMs: %w", errKeyPair)
+	}
 	return certificate, err
 }
 
@@ -403,10 +354,6 @@ func (c ServerConfig) LoadTLSConfig(_ context.Context) (*tls.Config, error) {
 			return nil, err
 		}
 		if c.ReloadClientCAFile {
-			err = reloader.startWatching()
-			if err != nil {
-				return nil, err
-			}
 			tlsCfg.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) { return reloader.getClientConfig(tlsCfg) }
 		}
 		tlsCfg.ClientCAs = reloader.certPool

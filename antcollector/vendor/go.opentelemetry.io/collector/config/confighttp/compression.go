@@ -121,10 +121,16 @@ func httpContentDecompressor(h http.Handler, maxRequestBodySize int64, eh func(w
 				return zr, nil
 			},
 			"snappy": func(body io.ReadCloser) (io.ReadCloser, error) {
-				return struct {
-					io.Reader
-					io.Closer
-				}{Reader: snappy.NewReader(body), Closer: body}, nil
+				sr := snappy.NewReader(body)
+				sb := new(bytes.Buffer)
+				_, err := io.Copy(sb, sr)
+				if err != nil {
+					return nil, err
+				}
+				if err = body.Close(); err != nil {
+					return nil, err
+				}
+				return io.NopCloser(sb), nil
 			},
 		},
 	}

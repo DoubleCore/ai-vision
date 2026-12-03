@@ -8,360 +8,395 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"math"
+	"net"
+	"net/url"
+	"strconv"
 	"strings"
-	"time"
 
-	"github.com/mostynb/go-grpc-compression/nonclobbering/snappy"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/balancer"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 
 	"go.opentelemetry.io/collector/client"
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/config/configauth"
 	"go.opentelemetry.io/collector/config/configcompression"
-	grpcInternal "go.opentelemetry.io/collector/config/configgrpc/internal"
-	"go.opentelemetry.io/collector/config/confignet"
-	"go.opentelemetry.io/collector/config/configopaque"
-	"go.opentelemetry.io/collector/config/configtelemetry"
-	"go.opentelemetry.io/collector/config/configtls"
-	"go.opentelemetry.io/collector/config/internal"
-	"go.opentelemetry.io/collector/extension/auth"
+	"go.opentelemetry.io/collector/config/configgrpc/internal/grpccompression/snappy"
+	"go.opentelemetry.io/collector/config/configgrpc/internal/grpccompression/zstd"
+	"go.opentelemetry.io/collector/config/configmiddleware"
+	"go.opentelemetry.io/collector/confmap"
+	"go.opentelemetry.io/collector/extension/extensionauth"
 )
+
+// DefaultBalancerName is the name of the default load balancer.
+const DefaultBalancerName = "round_robin"
 
 var errMetadataNotFound = errors.New("no request metadata found")
 
-// KeepaliveClientConfig exposes the keepalive.ClientParameters to be used by the exporter.
-// Refer to the original data-structure for the meaning of each parameter:
-// https://godoc.org/google.golang.org/grpc/keepalive#ClientParameters
-type KeepaliveClientConfig struct {
-	Time                time.Duration `mapstructure:"time"`
-	Timeout             time.Duration `mapstructure:"timeout"`
-	PermitWithoutStream bool          `mapstructure:"permit_without_stream"`
-}
+var (
+	_ confmap.Validator = (*ClientConfig)(nil)
+	_ confmap.Validator = (*ServerConfig)(nil)
+)
 
-// NewDefaultKeepaliveClientConfig returns a new instance of KeepaliveClientConfig with default values.
-func NewDefaultKeepaliveClientConfig() *KeepaliveClientConfig {
-	return &KeepaliveClientConfig{
-		Time:    time.Second * 10,
-		Timeout: time.Second * 10,
+func validateClientConfig(cc *ClientConfig) error {
+	if after, ok := strings.CutPrefix(cc.Endpoint, "unix://"); ok {
+		if after == "" {
+			return errors.New("unix socket path cannot be empty")
+		}
+		return nil
 	}
-}
 
-// ClientConfig defines common settings for a gRPC client configuration.
-type ClientConfig struct {
-	// The target to which the exporter is going to send traces or metrics,
-	// using the gRPC protocol. The valid syntax is described at
-	// https://github.com/grpc/grpc/blob/master/doc/naming.md.
-	Endpoint string `mapstructure:"endpoint"`
-
-	// The compression key for supported compression types within collector.
-	Compression configcompression.Type `mapstructure:"compression"`
-
-	// TLSSetting struct exposes TLS client configuration.
-	TLSSetting configtls.ClientConfig `mapstructure:"tls"`
-
-	// The keepalive parameters for gRPC client. See grpc.WithKeepaliveParams.
-	// (https://godoc.org/google.golang.org/grpc#WithKeepaliveParams).
-	Keepalive *KeepaliveClientConfig `mapstructure:"keepalive"`
-
-	// ReadBufferSize for gRPC client. See grpc.WithReadBufferSize.
-	// (https://godoc.org/google.golang.org/grpc#WithReadBufferSize).
-	ReadBufferSize int `mapstructure:"read_buffer_size"`
-
-	// WriteBufferSize for gRPC gRPC. See grpc.WithWriteBufferSize.
-	// (https://godoc.org/google.golang.org/grpc#WithWriteBufferSize).
-	WriteBufferSize int `mapstructure:"write_buffer_size"`
-
-	// WaitForReady parameter configures client to wait for ready state before sending data.
-	// (https://github.com/grpc/grpc/blob/master/doc/wait-for-ready.md)
-	WaitForReady bool `mapstructure:"wait_for_ready"`
-
-	// The headers associated with gRPC requests.
-	Headers map[string]configopaque.String `mapstructure:"headers"`
-
-	// Sets the balancer in grpclb_policy to discover the servers. Default is pick_first.
-	// https://github.com/grpc/grpc-go/blob/master/examples/features/load_balancing/README.md
-	BalancerName string `mapstructure:"balancer_name"`
-
-	// WithAuthority parameter configures client to rewrite ":authority" header
-	// (godoc.org/google.golang.org/grpc#WithAuthority)
-	Authority string `mapstructure:"authority"`
-
-	// Auth configuration for outgoing RPCs.
-	Auth *configauth.Authentication `mapstructure:"auth"`
-}
-
-// NewDefaultClientConfig returns a new instance of ClientConfig with default values.
-func NewDefaultClientConfig() *ClientConfig {
-	return &ClientConfig{
-		TLSSetting: configtls.NewDefaultClientConfig(),
-		Keepalive:  NewDefaultKeepaliveClientConfig(),
-		Auth:       configauth.NewDefaultAuthentication(),
+	if endpoint := cc.sanitizedEndpoint(); endpoint != "" {
+		// Validate that the port is in the address
+		_, port, err := net.SplitHostPort(endpoint)
+		if err != nil {
+			return err
+		}
+		if _, err := strconv.Atoi(port); err != nil {
+			return fmt.Errorf(`invalid port "%v"`, port)
+		}
 	}
-}
 
-// KeepaliveServerConfig is the configuration for keepalive.
-type KeepaliveServerConfig struct {
-	ServerParameters  *KeepaliveServerParameters  `mapstructure:"server_parameters"`
-	EnforcementPolicy *KeepaliveEnforcementPolicy `mapstructure:"enforcement_policy"`
-}
-
-// NewDefaultKeepaliveServerConfig returns a new instance of KeepaliveServerConfig with default values.
-func NewDefaultKeepaliveServerConfig() *KeepaliveServerConfig {
-	return &KeepaliveServerConfig{
-		ServerParameters:  NewDefaultKeepaliveServerParameters(),
-		EnforcementPolicy: NewDefaultKeepaliveEnforcementPolicy(),
+	if cc.BalancerName != "" {
+		if balancer.Get(cc.BalancerName) == nil {
+			return fmt.Errorf("invalid balancer_name: %s", cc.BalancerName)
+		}
 	}
-}
 
-// KeepaliveServerParameters allow configuration of the keepalive.ServerParameters.
-// The same default values as keepalive.ServerParameters are applicable and get applied by the server.
-// See https://godoc.org/google.golang.org/grpc/keepalive#ServerParameters for details.
-type KeepaliveServerParameters struct {
-	MaxConnectionIdle     time.Duration `mapstructure:"max_connection_idle"`
-	MaxConnectionAge      time.Duration `mapstructure:"max_connection_age"`
-	MaxConnectionAgeGrace time.Duration `mapstructure:"max_connection_age_grace"`
-	Time                  time.Duration `mapstructure:"time"`
-	Timeout               time.Duration `mapstructure:"timeout"`
-}
-
-// NewDefaultKeepaliveServerParameters creates and returns a new instance of KeepaliveServerParameters with default settings.
-func NewDefaultKeepaliveServerParameters() *KeepaliveServerParameters {
-	return &KeepaliveServerParameters{}
-}
-
-// KeepaliveEnforcementPolicy allow configuration of the keepalive.EnforcementPolicy.
-// The same default values as keepalive.EnforcementPolicy are applicable and get applied by the server.
-// See https://godoc.org/google.golang.org/grpc/keepalive#EnforcementPolicy for details.
-type KeepaliveEnforcementPolicy struct {
-	MinTime             time.Duration `mapstructure:"min_time"`
-	PermitWithoutStream bool          `mapstructure:"permit_without_stream"`
-}
-
-// NewDefaultKeepaliveEnforcementPolicy creates and returns a new instance of KeepaliveEnforcementPolicy with default settings.
-func NewDefaultKeepaliveEnforcementPolicy() *KeepaliveEnforcementPolicy {
-	return &KeepaliveEnforcementPolicy{}
-}
-
-// ServerConfig defines common settings for a gRPC server configuration.
-type ServerConfig struct {
-	// Server net.Addr config. For transport only "tcp" and "unix" are valid options.
-	NetAddr confignet.AddrConfig `mapstructure:",squash"`
-
-	// Configures the protocol to use TLS.
-	// The default value is nil, which will cause the protocol to not use TLS.
-	TLSSetting *configtls.ServerConfig `mapstructure:"tls"`
-
-	// MaxRecvMsgSizeMiB sets the maximum size (in MiB) of messages accepted by the server.
-	MaxRecvMsgSizeMiB uint64 `mapstructure:"max_recv_msg_size_mib"`
-
-	// MaxConcurrentStreams sets the limit on the number of concurrent streams to each ServerTransport.
-	// It has effect only for streaming RPCs.
-	MaxConcurrentStreams uint32 `mapstructure:"max_concurrent_streams"`
-
-	// ReadBufferSize for gRPC server. See grpc.ReadBufferSize.
-	// (https://godoc.org/google.golang.org/grpc#ReadBufferSize).
-	ReadBufferSize int `mapstructure:"read_buffer_size"`
-
-	// WriteBufferSize for gRPC server. See grpc.WriteBufferSize.
-	// (https://godoc.org/google.golang.org/grpc#WriteBufferSize).
-	WriteBufferSize int `mapstructure:"write_buffer_size"`
-
-	// Keepalive anchor for all the settings related to keepalive.
-	Keepalive *KeepaliveServerConfig `mapstructure:"keepalive"`
-
-	// Auth for this receiver
-	Auth *configauth.Authentication `mapstructure:"auth"`
-
-	// Include propagates the incoming connection's metadata to downstream consumers.
-	// Experimental: *NOTE* this option is subject to change or removal in the future.
-	IncludeMetadata bool `mapstructure:"include_metadata"`
-}
-
-// NewDefaultServerConfig returns a new instance of ServerConfig with default values.
-func NewDefaultServerConfig() *ServerConfig {
-	return &ServerConfig{
-		Keepalive: NewDefaultKeepaliveServerConfig(),
-		Auth:      configauth.NewDefaultAuthentication(),
+	if cc.DialerMiddleware.HasValue() && !configmiddleware.IsCustomTCPRoutingEnabled() {
+		return errors.New("use of the dialer_middleware feature requires to enable the feature gate 'pkg.configmiddleware.CustomTCPRouting'")
 	}
+
+	return nil
 }
 
-// sanitizedEndpoint strips the prefix of either http:// or https:// from configgrpc.ClientConfig.Endpoint.
-func (gcs *ClientConfig) sanitizedEndpoint() string {
+// sanitizedEndpoint strips the URI scheme and authority from the endpoint to
+// extract the host:port for validation. It handles http://, https://, and any
+// gRPC resolver scheme URI (e.g. dns:///host:port, passthrough:///host:port).
+// For gRPC URIs of the form "scheme://[authority]/endpoint", the authority is
+// also stripped, matching the parsing behavior of grpc-go's url.Parse approach.
+func (cc *ClientConfig) sanitizedEndpoint() string {
 	switch {
-	case gcs.isSchemeHTTP():
-		return strings.TrimPrefix(gcs.Endpoint, "http://")
-	case gcs.isSchemeHTTPS():
-		return strings.TrimPrefix(gcs.Endpoint, "https://")
+	case cc.isSchemeHTTP():
+		return strings.TrimPrefix(cc.Endpoint, "http://")
+	case cc.isSchemeHTTPS():
+		return strings.TrimPrefix(cc.Endpoint, "https://")
 	default:
-		return gcs.Endpoint
+		// Only attempt URI parsing if the endpoint contains "://", which
+		// distinguishes a scheme URI (e.g. "dns:///host:port") from a bare
+		// host:port. Without this check, url.Parse("host:port") would
+		// misinterpret "host" as the scheme.
+		if !strings.Contains(cc.Endpoint, "://") {
+			return cc.Endpoint
+		}
+		// Parse as a URI to strip scheme and authority, matching how grpc-go
+		// parses target URIs via url.Parse in grpc.NewClient.
+		u, err := url.Parse(cc.Endpoint)
+		if err != nil {
+			return cc.Endpoint
+		}
+		return strings.TrimPrefix(u.Path, "/")
 	}
 }
 
-func (gcs *ClientConfig) isSchemeHTTP() bool {
-	return strings.HasPrefix(gcs.Endpoint, "http://")
+// grpcDialTarget returns the target string to pass to grpc.NewClient.
+// For http:// and https:// prefixes (which are not gRPC resolver schemes),
+// the prefix is stripped. For all other endpoints, the value is passed through
+// to grpc.NewClient as-is, allowing any gRPC resolver scheme (e.g. dns:///,
+// passthrough:///, xds:///) to be used directly.
+func (cc *ClientConfig) grpcDialTarget() string {
+	switch {
+	case cc.isSchemeHTTP(), cc.isSchemeHTTPS():
+		return cc.sanitizedEndpoint()
+	default:
+		return cc.Endpoint
+	}
 }
 
-func (gcs *ClientConfig) isSchemeHTTPS() bool {
-	return strings.HasPrefix(gcs.Endpoint, "https://")
+func (cc *ClientConfig) isSchemeHTTP() bool {
+	return strings.HasPrefix(cc.Endpoint, "http://")
 }
+
+func (cc *ClientConfig) isSchemeHTTPS() bool {
+	return strings.HasPrefix(cc.Endpoint, "https://")
+}
+
+// ToClientConnOption is a sealed interface wrapping options for [ClientConfig.ToClientConn].
+type ToClientConnOption interface {
+	isToClientConnOption()
+}
+
+type grpcDialOptionWrapper struct {
+	opt grpc.DialOption
+}
+
+// WithGrpcDialOption wraps a [grpc.DialOption] into a [ToClientConnOption].
+func WithGrpcDialOption(opt grpc.DialOption) ToClientConnOption {
+	return grpcDialOptionWrapper{opt: opt}
+}
+func (grpcDialOptionWrapper) isToClientConnOption() {}
 
 // ToClientConn creates a client connection to the given target. By default, it's
 // a non-blocking dial (the function won't wait for connections to be
 // established, and connecting happens in the background). To make it a blocking
-// dial, use grpc.WithBlock() dial option.
-func (gcs *ClientConfig) ToClientConn(_ context.Context, host component.Host, settings component.TelemetrySettings, extraOpts ...grpc.DialOption) (*grpc.ClientConn, error) {
-	opts, err := gcs.toDialOptions(host, settings)
+// dial, use the WithGrpcDialOption(grpc.WithBlock()) option.
+//
+// To allow the configuration to reference middleware or authentication extensions,
+// the `extensions` argument should be the output of `host.GetExtensions()`.
+// It may also be `nil` in tests where no such extension is expected to be used.
+func (cc *ClientConfig) ToClientConn(
+	ctx context.Context,
+	extensions map[component.ID]component.Component,
+	settings component.TelemetrySettings,
+	extraOpts ...ToClientConnOption,
+) (*grpc.ClientConn, error) {
+	grpcOpts, err := cc.getGrpcDialOptions(ctx, extensions, settings, extraOpts)
 	if err != nil {
 		return nil, err
 	}
-	opts = append(opts, extraOpts...)
-	return grpc.NewClient(gcs.sanitizedEndpoint(), opts...)
+	if cc.DialerMiddleware.HasValue() {
+		fn, rerr := cc.DialerMiddleware.Get().GetDialer(ctx, extensions)
+		if rerr != nil {
+			return nil, rerr
+		}
+		grpcOpts = append(grpcOpts, grpc.WithContextDialer(func(ctx context.Context, address string) (net.Conn, error) {
+			return fn(ctx, "tcp", address)
+		}))
+	}
+	conn, err := grpc.NewClient(cc.grpcDialTarget(), grpcOpts...)
+	if err != nil {
+		return nil, err
+	}
+
+	// Initiate connection to match the previous behavior of DialContext
+	// This ensures the connection is established eagerly rather than lazily
+	conn.Connect()
+
+	return conn, nil
 }
 
-func (gcs *ClientConfig) toDialOptions(host component.Host, settings component.TelemetrySettings) ([]grpc.DialOption, error) {
+func (cc *ClientConfig) addHeadersIfAbsent(ctx context.Context) context.Context {
+	kv := make([]string, 0, 2*len(cc.Headers))
+	existingMd, _ := metadata.FromOutgoingContext(ctx)
+	for k, v := range cc.Headers.Iter {
+		if len(existingMd.Get(k)) == 0 {
+			kv = append(kv, k, string(v))
+		}
+	}
+	return metadata.AppendToOutgoingContext(ctx, kv...)
+}
+
+func (cc *ClientConfig) getGrpcDialOptions(
+	ctx context.Context,
+	extensions map[component.ID]component.Component,
+	settings component.TelemetrySettings,
+	extraOpts []ToClientConnOption,
+) ([]grpc.DialOption, error) {
 	var opts []grpc.DialOption
-	if gcs.Compression.IsCompressed() {
-		cp, err := getGRPCCompressionName(gcs.Compression)
+	var callOpts []grpc.CallOption
+	callOpts = append(callOpts, grpc.WaitForReady(cc.WaitForReady))
+	if cc.Compression.IsCompressed() {
+		cp, err := getGRPCCompressionName(cc.Compression)
 		if err != nil {
 			return nil, err
 		}
-		opts = append(opts, grpc.WithDefaultCallOptions(grpc.UseCompressor(cp)))
+		callOpts = append(callOpts, grpc.UseCompressor(cp))
 	}
+	opts = append(opts, grpc.WithDefaultCallOptions(callOpts...))
 
-	tlsCfg, err := gcs.TLSSetting.LoadTLSConfig(context.Background())
+	tlsCfg, err := cc.TLS.LoadTLSConfig(ctx)
 	if err != nil {
 		return nil, err
 	}
 	cred := insecure.NewCredentials()
 	if tlsCfg != nil {
 		cred = credentials.NewTLS(tlsCfg)
-	} else if gcs.isSchemeHTTPS() {
+	} else if cc.isSchemeHTTPS() {
 		cred = credentials.NewTLS(&tls.Config{})
 	}
 	opts = append(opts, grpc.WithTransportCredentials(cred))
 
-	if gcs.ReadBufferSize > 0 {
-		opts = append(opts, grpc.WithReadBufferSize(gcs.ReadBufferSize))
+	if cc.ReadBufferSize > 0 {
+		opts = append(opts, grpc.WithReadBufferSize(cc.ReadBufferSize))
 	}
 
-	if gcs.WriteBufferSize > 0 {
-		opts = append(opts, grpc.WithWriteBufferSize(gcs.WriteBufferSize))
+	if cc.WriteBufferSize > 0 {
+		opts = append(opts, grpc.WithWriteBufferSize(cc.WriteBufferSize))
 	}
 
-	if gcs.Keepalive != nil {
+	if cc.Keepalive.HasValue() {
+		keepaliveConfig := cc.Keepalive.Get()
 		keepAliveOption := grpc.WithKeepaliveParams(keepalive.ClientParameters{
-			Time:                gcs.Keepalive.Time,
-			Timeout:             gcs.Keepalive.Timeout,
-			PermitWithoutStream: gcs.Keepalive.PermitWithoutStream,
+			Time:                keepaliveConfig.Time,
+			Timeout:             keepaliveConfig.Timeout,
+			PermitWithoutStream: keepaliveConfig.PermitWithoutStream,
 		})
 		opts = append(opts, keepAliveOption)
 	}
 
-	if gcs.Auth != nil {
-		if host.GetExtensions() == nil {
-			return nil, errors.New("no extensions configuration available")
+	if cc.Auth.HasValue() {
+		if extensions == nil {
+			return nil, errors.New("authentication was configured but this component or its host does not support extensions")
 		}
 
-		grpcAuthenticator, cerr := gcs.Auth.GetClientAuthenticator(host.GetExtensions())
+		grpcAuthenticator, cerr := cc.Auth.Get().GetGRPCClientAuthenticator(ctx, extensions)
 		if cerr != nil {
 			return nil, cerr
 		}
 
 		perRPCCredentials, perr := grpcAuthenticator.PerRPCCredentials()
 		if perr != nil {
-			return nil, err
+			return nil, perr
 		}
 		opts = append(opts, grpc.WithPerRPCCredentials(perRPCCredentials))
 	}
 
-	if gcs.BalancerName != "" {
-		valid := validateBalancerName(gcs.BalancerName)
-		if !valid {
-			return nil, fmt.Errorf("invalid balancer_name: %s", gcs.BalancerName)
-		}
-		opts = append(opts, grpc.WithDefaultServiceConfig(fmt.Sprintf(`{"loadBalancingPolicy":"%s"}`, gcs.BalancerName)))
+	if cc.BalancerName != "" {
+		opts = append(opts, grpc.WithDefaultServiceConfig(fmt.Sprintf(`{"loadBalancingPolicy":%q}`, cc.BalancerName)))
 	}
 
-	if gcs.Authority != "" {
-		opts = append(opts, grpc.WithAuthority(gcs.Authority))
+	if cc.Authority != "" {
+		opts = append(opts, grpc.WithAuthority(cc.Authority))
 	}
 
 	otelOpts := []otelgrpc.Option{
 		otelgrpc.WithTracerProvider(settings.TracerProvider),
 		otelgrpc.WithPropagators(otel.GetTextMapPropagator()),
-	}
-	if settings.MetricsLevel >= configtelemetry.LevelDetailed {
-		otelOpts = append(otelOpts, otelgrpc.WithMeterProvider(settings.MeterProvider))
+		otelgrpc.WithMeterProvider(settings.MeterProvider),
 	}
 
 	// Enable OpenTelemetry observability plugin.
 	opts = append(opts, grpc.WithStatsHandler(otelgrpc.NewClientHandler(otelOpts...)))
 
+	if len(cc.Headers) > 0 {
+		opts = append(opts,
+			grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, gcc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				return invoker(cc.addHeadersIfAbsent(ctx), method, req, reply, gcc, opts...)
+			}),
+			grpc.WithStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, gcc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+				return streamer(cc.addHeadersIfAbsent(ctx), desc, gcc, method, opts...)
+			}),
+		)
+	}
+
+	// Apply middleware options. Note: OpenTelemetry could be registered as an extension.
+	if len(cc.Middlewares) > 0 && extensions == nil {
+		return nil, errors.New("middlewares were configured but this component or its host does not support extensions")
+	}
+	for _, middleware := range cc.Middlewares {
+		middlewareOptions, err := middleware.GetGRPCClientOptions(ctx, extensions)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get gRPC client options from middleware: %w", err)
+		}
+		opts = append(opts, middlewareOptions...)
+	}
+
+	for _, opt := range extraOpts {
+		if wrapper, ok := opt.(grpcDialOptionWrapper); ok {
+			opts = append(opts, wrapper.opt)
+		}
+	}
+
+	if cc.UserAgent != "" {
+		opts = append(opts, grpc.WithUserAgent(cc.UserAgent))
+	}
+
 	return opts, nil
 }
 
-func validateBalancerName(balancerName string) bool {
-	return balancer.Get(balancerName) != nil
+func validateMaxRecvMsgSizeMiB(maxRecvMsgSizeMiB int) error {
+	if maxRecvMsgSizeMiB*1024*1024 < 0 {
+		return fmt.Errorf("invalid max_recv_msg_size_mib value, must be between 1 and %d: %d", math.MaxInt/1024/1024, maxRecvMsgSizeMiB)
+	}
+	return nil
 }
 
-// ToServer returns a grpc.Server for the configuration
-func (gss *ServerConfig) ToServer(_ context.Context, host component.Host, settings component.TelemetrySettings, extraOpts ...grpc.ServerOption) (*grpc.Server, error) {
-	opts, err := gss.toServerOption(host, settings)
+// ToServerOption is a sealed interface wrapping options for [ServerConfig.ToServer].
+type ToServerOption interface {
+	isToServerOption()
+}
+
+type grpcServerOptionWrapper struct {
+	opt grpc.ServerOption
+}
+
+// WithGrpcServerOption wraps a [grpc.ServerOption] into a [ToServerOption].
+func WithGrpcServerOption(opt grpc.ServerOption) ToServerOption {
+	return grpcServerOptionWrapper{opt: opt}
+}
+func (grpcServerOptionWrapper) isToServerOption() {}
+
+// ToServer returns a [grpc.Server] for the configuration.
+//
+// To allow the configuration to reference middleware or authentication extensions,
+// the `extensions` argument should be the output of `host.GetExtensions()`.
+// It may also be `nil` in tests where no such extension is expected to be used.
+func (sc *ServerConfig) ToServer(
+	ctx context.Context,
+	extensions map[component.ID]component.Component,
+	settings component.TelemetrySettings,
+	extraOpts ...ToServerOption,
+) (*grpc.Server, error) {
+	grpcOpts, err := sc.getGrpcServerOptions(ctx, extensions, settings, extraOpts)
 	if err != nil {
 		return nil, err
 	}
-	opts = append(opts, extraOpts...)
-	return grpc.NewServer(opts...), nil
+	return grpc.NewServer(grpcOpts...), nil
 }
 
-func (gss *ServerConfig) toServerOption(host component.Host, settings component.TelemetrySettings) ([]grpc.ServerOption, error) {
-	switch gss.NetAddr.Transport {
-	case confignet.TransportTypeTCP, confignet.TransportTypeTCP4, confignet.TransportTypeTCP6, confignet.TransportTypeUDP, confignet.TransportTypeUDP4, confignet.TransportTypeUDP6:
-		internal.WarnOnUnspecifiedHost(settings.Logger, gss.NetAddr.Endpoint)
-	}
-
+func (sc *ServerConfig) getGrpcServerOptions(
+	ctx context.Context,
+	extensions map[component.ID]component.Component,
+	settings component.TelemetrySettings,
+	extraOpts []ToServerOption,
+) ([]grpc.ServerOption, error) {
 	var opts []grpc.ServerOption
 
-	if gss.TLSSetting != nil {
-		tlsCfg, err := gss.TLSSetting.LoadTLSConfig(context.Background())
+	if sc.TLS.HasValue() {
+		tlsCfg, err := sc.TLS.Get().LoadTLSConfig(ctx)
 		if err != nil {
 			return nil, err
 		}
 		opts = append(opts, grpc.Creds(credentials.NewTLS(tlsCfg)))
 	}
 
-	if gss.MaxRecvMsgSizeMiB > 0 {
-		opts = append(opts, grpc.MaxRecvMsgSize(int(gss.MaxRecvMsgSizeMiB*1024*1024)))
+	if sc.MaxRecvMsgSizeMiB > 0 && sc.MaxRecvMsgSizeMiB*1024*1024 > 0 {
+		opts = append(opts, grpc.MaxRecvMsgSize(sc.MaxRecvMsgSizeMiB*1024*1024))
+		// The zstd decoder allocates a window as large as the frame declares
+		// before it produces any output, so it has to know what this server
+		// accepts.
+		zstd.SetMaxRecvMsgSize(sc.MaxRecvMsgSizeMiB * 1024 * 1024)
 	}
 
-	if gss.MaxConcurrentStreams > 0 {
-		opts = append(opts, grpc.MaxConcurrentStreams(gss.MaxConcurrentStreams))
+	if sc.MaxConcurrentStreams > 0 {
+		opts = append(opts, grpc.MaxConcurrentStreams(sc.MaxConcurrentStreams))
 	}
 
-	if gss.ReadBufferSize > 0 {
-		opts = append(opts, grpc.ReadBufferSize(gss.ReadBufferSize))
+	if sc.ReadBufferSize > 0 {
+		opts = append(opts, grpc.ReadBufferSize(sc.ReadBufferSize))
 	}
 
-	if gss.WriteBufferSize > 0 {
-		opts = append(opts, grpc.WriteBufferSize(gss.WriteBufferSize))
+	if sc.WriteBufferSize > 0 {
+		opts = append(opts, grpc.WriteBufferSize(sc.WriteBufferSize))
 	}
 
 	// The default values referenced in the GRPC docs are set within the server, so this code doesn't need
 	// to apply them over zero/nil values before passing these as grpc.ServerOptions.
 	// The following shows the server code for applying default grpc.ServerOptions.
 	// https://github.com/grpc/grpc-go/blob/120728e1f775e40a2a764341939b78d666b08260/internal/transport/http2_server.go#L184-L200
-	if gss.Keepalive != nil {
-		if gss.Keepalive.ServerParameters != nil {
-			svrParams := gss.Keepalive.ServerParameters
+	if sc.Keepalive.HasValue() {
+		keepaliveConfig := sc.Keepalive.Get()
+		if keepaliveConfig.ServerParameters.HasValue() {
+			svrParams := keepaliveConfig.ServerParameters.Get()
 			opts = append(opts, grpc.KeepaliveParams(keepalive.ServerParameters{
 				MaxConnectionIdle:     svrParams.MaxConnectionIdle,
 				MaxConnectionAge:      svrParams.MaxConnectionAge,
@@ -374,8 +409,8 @@ func (gss *ServerConfig) toServerOption(host component.Host, settings component.
 		// to apply them over zero/nil values before passing these as grpc.ServerOptions.
 		// The following shows the server code for applying default grpc.ServerOptions.
 		// https://github.com/grpc/grpc-go/blob/120728e1f775e40a2a764341939b78d666b08260/internal/transport/http2_server.go#L202-L205
-		if gss.Keepalive.EnforcementPolicy != nil {
-			enfPol := gss.Keepalive.EnforcementPolicy
+		if keepaliveConfig.EnforcementPolicy.HasValue() {
+			enfPol := keepaliveConfig.EnforcementPolicy.Get()
 			opts = append(opts, grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 				MinTime:             enfPol.MinTime,
 				PermitWithoutStream: enfPol.PermitWithoutStream,
@@ -386,34 +421,43 @@ func (gss *ServerConfig) toServerOption(host component.Host, settings component.
 	var uInterceptors []grpc.UnaryServerInterceptor
 	var sInterceptors []grpc.StreamServerInterceptor
 
-	if gss.Auth != nil {
-		authenticator, err := gss.Auth.GetServerAuthenticator(host.GetExtensions())
+	// Add client info first, before auth.
+	uInterceptors = append(uInterceptors, enhanceWithClientInformation(sc.IncludeMetadata))
+	sInterceptors = append(sInterceptors, enhanceStreamWithClientInformation(sc.IncludeMetadata)) //nolint:contextcheck // context already handled
+
+	if sc.Auth.HasValue() {
+		authenticator, err := sc.Auth.Get().GetServerAuthenticator(ctx, extensions)
 		if err != nil {
 			return nil, err
 		}
 
-		uInterceptors = append(uInterceptors, func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
-			return authUnaryServerInterceptor(ctx, req, info, handler, authenticator)
-		})
-		sInterceptors = append(sInterceptors, func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-			return authStreamServerInterceptor(srv, ss, info, handler, authenticator)
-		})
+		uInterceptors = append(uInterceptors, authUnaryServerInterceptor(authenticator))
+		sInterceptors = append(sInterceptors, authStreamServerInterceptor(authenticator)) //nolint:contextcheck // context already handled
 	}
 
 	otelOpts := []otelgrpc.Option{
 		otelgrpc.WithTracerProvider(settings.TracerProvider),
 		otelgrpc.WithPropagators(otel.GetTextMapPropagator()),
-	}
-	if settings.MetricsLevel >= configtelemetry.LevelDetailed {
-		otelOpts = append(otelOpts, otelgrpc.WithMeterProvider(settings.MeterProvider))
+		otelgrpc.WithMeterProvider(settings.MeterProvider),
 	}
 
 	// Enable OpenTelemetry observability plugin.
-
-	uInterceptors = append(uInterceptors, enhanceWithClientInformation(gss.IncludeMetadata))
-	sInterceptors = append(sInterceptors, enhanceStreamWithClientInformation(gss.IncludeMetadata))
-
 	opts = append(opts, grpc.StatsHandler(otelgrpc.NewServerHandler(otelOpts...)), grpc.ChainUnaryInterceptor(uInterceptors...), grpc.ChainStreamInterceptor(sInterceptors...))
+
+	// Apply middleware options. Note: OpenTelemetry could be registered as an extension.
+	for _, middleware := range sc.Middlewares {
+		middlewareOptions, err := middleware.GetGRPCServerOptions(ctx, extensions)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get gRPC server options from middleware: %w", err)
+		}
+		opts = append(opts, middlewareOptions...)
+	}
+
+	for _, opt := range extraOpts {
+		if wrapper, ok := opt.(grpcServerOptionWrapper); ok {
+			opts = append(opts, wrapper.opt)
+		}
+	}
 
 	return opts, nil
 }
@@ -426,7 +470,7 @@ func getGRPCCompressionName(compressionType configcompression.Type) (string, err
 	case configcompression.TypeSnappy:
 		return snappy.Name, nil
 	case configcompression.TypeZstd:
-		return grpcInternal.ZstdName, nil
+		return zstd.Name, nil
 	default:
 		return "", fmt.Errorf("unsupported compression type %q", compressionType)
 	}
@@ -434,13 +478,13 @@ func getGRPCCompressionName(compressionType configcompression.Type) (string, err
 
 // enhanceWithClientInformation intercepts the incoming RPC, replacing the incoming context with one that includes
 // a client.Info, potentially with the peer's address.
-func enhanceWithClientInformation(includeMetadata bool) func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+func enhanceWithClientInformation(includeMetadata bool) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		return handler(contextWithClient(ctx, includeMetadata), req)
 	}
 }
 
-func enhanceStreamWithClientInformation(includeMetadata bool) func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+func enhanceStreamWithClientInformation(includeMetadata bool) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		return handler(srv, wrapServerStream(contextWithClient(ss.Context(), includeMetadata), ss))
 	}
@@ -465,31 +509,43 @@ func contextWithClient(ctx context.Context, includeMetadata bool) context.Contex
 	return client.NewContext(ctx, cl)
 }
 
-func authUnaryServerInterceptor(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler, server auth.Server) (any, error) {
-	headers, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		return nil, errMetadataNotFound
-	}
+func authUnaryServerInterceptor(server extensionauth.Server) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		headers, ok := metadata.FromIncomingContext(ctx)
+		if !ok {
+			return nil, errMetadataNotFound
+		}
 
-	ctx, err := server.Authenticate(ctx, headers)
-	if err != nil {
-		return nil, err
-	}
+		ctx, err := server.Authenticate(ctx, headers)
+		if err != nil {
+			if s, ok := status.FromError(err); ok {
+				return nil, s.Err()
+			}
 
-	return handler(ctx, req)
+			return nil, status.Error(codes.Unauthenticated, err.Error())
+		}
+
+		return handler(ctx, req)
+	}
 }
 
-func authStreamServerInterceptor(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler, server auth.Server) error {
-	ctx := stream.Context()
-	headers, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		return errMetadataNotFound
-	}
+func authStreamServerInterceptor(server extensionauth.Server) grpc.StreamServerInterceptor {
+	return func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		ctx := stream.Context()
+		headers, ok := metadata.FromIncomingContext(ctx)
+		if !ok {
+			return errMetadataNotFound
+		}
 
-	ctx, err := server.Authenticate(ctx, headers)
-	if err != nil {
-		return err
-	}
+		ctx, err := server.Authenticate(ctx, headers)
+		if err != nil {
+			if s, ok := status.FromError(err); ok {
+				return s.Err()
+			}
 
-	return handler(srv, wrapServerStream(ctx, stream))
+			return status.Error(codes.Unauthenticated, err.Error())
+		}
+
+		return handler(srv, wrapServerStream(ctx, stream))
+	}
 }
