@@ -174,6 +174,32 @@ Skill reports. A path argument is evidence only for a known file reader
 (`read`, `read_file`, or `readfile`). The standard `execute_tool` operation
 identifies tool spans when the legacy `gen_ai.span.kind` attribute is absent.
 
+A derived Skill load with span links counts as one use with its linked,
+successful `SKILL.md` read in the same Trace, even if their times do not
+overlap. OpenClaw markers with a matching producer call ID supply the catalog
+name even when the directory differs or the path is redacted. The original
+read supplies history, duration, and the `[from, to)` window timestamp; both
+source spans remain available in Trace detail without changing stored payloads.
+The read detail and its config drawer use the verified catalog name without
+changing the entry path inferred from the arguments.
+If only the OpenClaw marker is recalled, the scan looks up the exact source
+via native span batch with the same Space, user and product predicates. Each
+returned span is checked against the requested Space and Agent before use;
+the batch does not load the whole Trace or restore media payloads. The 24-hour
+lookup range ends at the end of the marker hour. Each request handles up to
+200 span IDs, with up to 200 requests per scan. Near a window boundary, the scan
+also checks up to six minutes past `to` (the OpenClaw turn expiry plus one
+cleanup interval, bounded by the current time) for markers linked to reads
+inside the window. A marker with a verified source read already recalled in
+the lookahead cannot contribute to the requested window and does not consume
+a source lookup. Only the verified in-window read is counted; out-of-window
+markers never count on their own. If the source is missing, the marker remains
+in its own window. If the marker is delayed beyond
+this boundary reconciliation and its read cannot be recognized independently,
+the original marker remains the fallback rather than losing the call. Other
+linked loads still require a matching inferred Skill name; legacy periods
+without links retain the time-overlap rule.
+
 Confirmed failures of inferred `SKILL.md` reads increment `failedReads` and
 appear in Skill history with `failedRead: true` and the original Trace and
 Span IDs. Skill call counts, status rates, duration statistics, relations and

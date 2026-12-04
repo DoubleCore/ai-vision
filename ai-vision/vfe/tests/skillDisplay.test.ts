@@ -1525,6 +1525,131 @@ test("a native period overlapping its reads merges into them", () => {
   assert.deepEqual(nativeSeen, new Set(["typesafe-ai"]))
 })
 
+test("a derived Skill load merges with its linked read without time overlap", () => {
+  const read = {
+    ...skillRead("read", "weather", 0, 10),
+    trace_id: "trace",
+    status: { code: "OK", message: "" },
+  }
+  const independent = {
+    ...read,
+    ...skillRead("independent", "weather", 50, 10),
+  }
+  for (const [startMs, link] of [
+    [12, { trace_id: "trace", span_id: "read" }],
+    [10, { traceId: "trace", spanId: "read" }],
+  ] as const) {
+    const period = nativePeriod("load", "weather", 0, startMs)
+    const marker = {
+      ...period,
+      trace_id: "trace",
+      attributes: { ...period.attributes, "agentic.tool.derived": true },
+      links: [link],
+    }
+    assert.deepEqual(
+      resolveCountedSkillSpans([marker, read, independent]).counted,
+      [read, independent]
+    )
+  }
+})
+
+test("a linked Skill load stays separate from unrelated or failed reads", () => {
+  const read = {
+    ...skillRead("read", "weather", 0, 10),
+    trace_id: "trace",
+    status: { code: "OK", message: "" },
+  }
+  const period = nativePeriod("load", "weather", 0, 9)
+  const marker = {
+    ...period,
+    trace_id: "trace",
+    attributes: { ...period.attributes, "agentic.tool.derived": true },
+  }
+  for (const link of [
+    { trace_id: "other", span_id: "read" },
+    { trace_id: "trace", span_id: "missing" },
+  ]) {
+    const load = { ...marker, links: [link] }
+    assert.deepEqual(resolveCountedSkillSpans([read, load]).counted, [
+      read,
+      load,
+    ])
+  }
+  const load = { ...marker, links: [{ trace_id: "trace", span_id: "read" }] }
+  const other = { ...read, ...skillRead("read", "another-skill", 0, 10) }
+  assert.deepEqual(resolveCountedSkillSpans([other, load]).counted, [
+    other,
+    load,
+  ])
+  const failed = { ...read, status: { code: "ERROR", message: "read failed" } }
+  const result = resolveCountedSkillSpans([failed, load])
+  assert.deepEqual(result.counted, [load])
+  assert.deepEqual(result.failedReads, [failed])
+})
+
+test("an OpenClaw marker supplies the catalog name only for its verified source call", () => {
+  for (const args of [
+    '{"path":"/skills/atc-cli/SKILL.md"}',
+    '{"path":"/workspace/playbooks/atc/SKILL.md"}',
+    "[REDACTED]",
+  ]) {
+    const read = {
+      ...skillRead("read", "atc-cli", 0, 12),
+      trace_id: "trace",
+      status: { code: "OK", message: "" },
+      attributes: {
+        ...TOOL,
+        "gen_ai.tool.name": "read",
+        "gen_ai.tool.call.id": "call-1",
+        "gen_ai.tool.call.arguments": args,
+        "agentic.tool.type": "builtin",
+      },
+    }
+    const marker = {
+      ...nativePeriod("load", "atc", 0, 12),
+      trace_id: "trace",
+      status: read.status,
+      attributes: {
+        ...TOOL,
+        "agentic.tool.type": "skill",
+        "agentic.tool.name": "atc",
+        "agentic.tool.derived": true,
+        "agentic.tool.raw_name": "read",
+        "gen_ai.tool.name": "Skill",
+        "gen_ai.tool.call.id": "skill-load-call-1",
+      },
+      links: [{ trace_id: "trace", span_id: "read" }],
+    }
+    const result = resolveCountedSkillSpans([marker, read])
+    assert.deepEqual(result.counted, [read])
+    assert.equal(result.linkedNames.get(read), "atc")
+    assert.equal(read.attributes["gen_ai.tool.call.arguments"], args)
+    const detail = resolveSkillSpanDetail(read, [marker, read])
+    assert.equal(detail?.info.name, "atc")
+    assert.equal(
+      detail?.entryReadPath,
+      args.includes("atc-cli") ? "skills/atc-cli/SKILL.md" : "SKILL.md"
+    )
+
+    for (const unrelated of [
+      { ...read, trace_id: "other" },
+      { ...read, status: { code: "ERROR", message: "read failed" } },
+      {
+        ...read,
+        attributes: { ...read.attributes, "gen_ai.tool.call.id": "other" },
+      },
+    ]) {
+      const separate = resolveCountedSkillSpans([marker, unrelated])
+      assert.ok(separate.counted.includes(marker))
+      assert.equal(separate.linkedNames.size, 0)
+      assert.notEqual(
+        resolveSkillSpanDetail(unrelated, [marker, unrelated])?.info.name,
+        "atc"
+      )
+    }
+  }
+})
+
 test("a native period without reads of its own counts once", () => {
   // openai-docs shape: the plugin reports the period but nothing read the
   // SKILL.md through a tool call.
