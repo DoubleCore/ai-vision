@@ -270,10 +270,18 @@ test("Skill preview links to successful Codex, OpenCode and framework entry read
   expect(unexpected).toEqual([])
 })
 
-test("a repeated Skill expands in the root preview and opens the selected occurrence directly", async ({
+test("named loads stay separate and their linked entry reads remain navigable without another count", async ({
   page,
 }) => {
-  const firstCall = skillTrace.spans.find((span) => span.span_id === "plain")!
+  const firstCall = {
+    ...trace.spans.find((span) => span.span_id === "plain")!,
+    name: `execute_tool load_skill ${name}`,
+    attributes: {
+      "gen_ai.operation.name": "execute_tool",
+      "gen_ai.tool.name": "load_skill",
+      "gen_ai.skill.name": name,
+    },
+  }
   const secondCall = {
     ...firstCall,
     span_id: "retry",
@@ -281,10 +289,31 @@ test("a repeated Skill expands in the root preview and opens the selected occurr
     start_time_unix_nano: "2026-10-16T00:00:03.000Z",
     end_time_unix_nano: "2026-10-16T00:00:03.100Z",
   }
+  const entryRead = {
+    ...firstCall,
+    span_id: "linked-entry",
+    parent_span_id: firstCall.span_id,
+    name: "read_file",
+    status: { code: "OK", message: "" },
+    links: [{ trace_id: firstCall.trace_id, span_id: firstCall.span_id }],
+    attributes: {
+      "gen_ai.operation.name": "execute_tool",
+      "gen_ai.tool.name": "read_file",
+      "gen_ai.tool.call.arguments": JSON.stringify({
+        path: `skills/${name}/SKILL.md`,
+      }),
+    },
+  }
   await prepare(page)
   const unexpected = await publicTrace(page, {
-    ...skillTrace,
-    spans: [...skillTrace.spans, secondCall],
+    ...trace,
+    spans: [
+      ...trace.spans.map((span) =>
+        span.span_id === "plain" ? firstCall : span
+      ),
+      secondCall,
+      entryRead,
+    ],
   })
   const summary = page.locator("[data-trace-panel=preview] section").filter({
     has: page.getByRole("heading", {
@@ -295,7 +324,8 @@ test("a repeated Skill expands in the root preview and opens the selected occurr
   const cell = summary.getByRole("cell", { name, exact: true })
   await cell.click()
   await expect(summary.locator("[data-skill-call]")).toHaveCount(2)
-  await expect(summary.getByRole("button", { name: /: plain$/ })).toBeVisible()
+  const first = summary.getByRole("button", { name: /: plain$/ })
+  await expect(first).toBeVisible()
   const retry = summary.getByRole("button", { name: /: retry$/ })
   await retry.click()
   const detail = page.getByTestId("native-span-detail")
@@ -311,6 +341,10 @@ test("a repeated Skill expands in the root preview and opens the selected occurr
     .click()
   await expect(retry).toBeVisible()
   await expect(page.locator('[data-trace-panel="process"]')).toBeHidden()
+  await first.click()
+  await expect(detail).toHaveAttribute("data-span-id", firstCall.span_id)
+  await detail.getByRole("button", { name: /^SKILL\.md ·/ }).click()
+  await expect(detail).toHaveAttribute("data-span-id", entryRead.span_id)
   expect(unexpected).toEqual([])
 })
 

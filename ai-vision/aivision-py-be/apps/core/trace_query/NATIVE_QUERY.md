@@ -188,7 +188,24 @@ Skill reports. A path argument is evidence only for a known file reader
 (`read`, `read_file`, or `readfile`). The standard `execute_tool` operation
 identifies tool spans when the legacy `gen_ai.span.kind` attribute is absent.
 
-A derived Skill load with span links counts as one use with its linked,
+For an explicit OpenTelemetry GenAI load by name, emit `gen_ai.operation.name=execute_tool`,
+`gen_ai.tool.name=load_skill`, and a non-blank `gen_ai.skill.name` on the same span.
+No arguments, `SKILL.md` path, or AI Vision-specific classification are required.
+An explicitly linked, inferred entry read for the same Skill in the same Trace
+is evidence, not another usage; the named load carries the count and history.
+SigNoz returns the linked load's identifying attributes with the read candidate
+even when the load is outside the selected dates, using the same query scope
+except for time. These attributes are not additional candidates or history rows.
+The usage belongs to the date of the named load, not the date of its entry read.
+Time overlap alone does not merge independent loads or reads.
+Only the dedicated `load_skill` tool is recognized by this contract; the Skill name
+on resource reads, script executions, or other tools is context, not a load.
+Skill overview and history require a SigNoz build that recalls these spans;
+older builds can omit them even when they support the skill spans endpoint.
+Cached Trace summaries use a new projection context so existing named loads
+are reprojected with their Skill tags.
+
+Other derived Skill loads with span links count as one use with their linked,
 successful `SKILL.md` read in the same Trace, even if their times do not
 overlap. OpenClaw markers with a matching producer call ID supply the catalog
 name even when the directory differs or the path is redacted. The original

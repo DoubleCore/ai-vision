@@ -58,6 +58,123 @@ const {
 
 const TOOL = { "gen_ai.span.kind": "TOOL" }
 
+test("named OpenTelemetry loads are reported without an entry path or arguments", () => {
+  const attrs = {
+    "gen_ai.operation.name": "execute_tool",
+    "gen_ai.tool.name": "load_skill",
+    "gen_ai.skill.name": "code-review",
+  }
+  const first = {
+    attributes: {
+      ...attrs,
+      "gen_ai.tool.call.arguments": '{"name":"code-review"}',
+    },
+  }
+  const second = { attributes: attrs }
+  const contextTools = ["read_skill_resource", "execute_command", "search"].map(
+    (tool) => ({ attributes: { ...attrs, "gen_ai.tool.name": tool } })
+  )
+  const control = {
+    attributes: {
+      "gen_ai.operation.name": "execute_tool",
+      "gen_ai.tool.name": "read_file",
+      "gen_ai.tool.call.arguments": '{"path":"/skills/code-review/SKILL.md"}',
+    },
+    status: { code: "OK" as const },
+  }
+  assert.deepEqual(resolveSkillSpanInfo(attrs), {
+    name: "code-review",
+    id: null,
+    derived: false,
+  })
+  assert.equal(resolveSkillDetailFields(attrs)?.entryReadPath, null)
+  assert.equal(
+    resolveSkillSpanInfo({ ...attrs, "gen_ai.skill.name": " " }),
+    null
+  )
+  assert.equal(
+    resolveSkillSpanInfo({ ...attrs, "gen_ai.operation.name": "chat" }),
+    null
+  )
+  const result = resolveCountedSkillSpans([
+    first,
+    ...contextTools,
+    second,
+    control,
+  ])
+  assert.deepEqual(result.counted, [first, second, control])
+  assert.deepEqual([...result.nativeSeen], ["code-review"])
+  const loadWithOpaqueArguments = {
+    attributes: {
+      ...attrs,
+      "gen_ai.tool.call.arguments":
+        '{"source":"command_path_fallback","command":"review"}',
+    },
+  }
+  assert.deepEqual(
+    resolveCountedSkillSpans([loadWithOpaqueArguments]).counted,
+    [loadWithOpaqueArguments]
+  )
+})
+
+test("a named OpenTelemetry load counts once and keeps its linked entry as evidence", () => {
+  const load = {
+    trace_id: "trace",
+    span_id: "load",
+    name: "load_skill",
+    attributes: {
+      "gen_ai.operation.name": "execute_tool",
+      "gen_ai.tool.name": "load_skill",
+      "gen_ai.skill.name": "code-review",
+    },
+  }
+  const entry = {
+    trace_id: "trace",
+    span_id: "entry",
+    parent_span_id: "load",
+    name: "read_file",
+    attributes: {
+      "gen_ai.operation.name": "execute_tool",
+      "gen_ai.tool.name": "read_file",
+      "gen_ai.tool.call.arguments": '{"path":"/skills/code-review/SKILL.md"}',
+    },
+    status: { code: "OK", message: "" },
+  }
+  const linkedRead = {
+    ...entry,
+    links: [{ trace_id: "trace", span_id: "load" }],
+  }
+  const linkedLoad = { ...load, links: [{ traceId: "trace", spanId: "entry" }] }
+  const classifiedLoad = {
+    ...linkedLoad,
+    attributes: {
+      ...linkedLoad.attributes,
+      "agentic.tool.type": "skill",
+      "agentic.tool.derived": true,
+    },
+  }
+  for (const [call, read] of [
+    [load, linkedRead],
+    [linkedLoad, entry],
+    [classifiedLoad, entry],
+  ] as const) {
+    const spans = [read, call]
+    assert.deepEqual(resolveCountedSkillSpans(spans).counted, [call])
+    const related = resolveSkillRelatedSpans(call, spans)
+    assert.equal(related.read, read)
+    assert.equal(related.files[0]?.span, read)
+  }
+  const foreign = { ...linkedRead, trace_id: "other-trace" }
+  assert.deepEqual(resolveCountedSkillSpans([load, foreign]).counted, [
+    load,
+    foreign,
+  ])
+  assert.deepEqual(resolveCountedSkillSpans([load, entry]).counted, [
+    load,
+    entry,
+  ])
+})
+
 test("entry recognition uses complete reader operands, including argv payloads", () => {
   const path = "skills/.system/deploy/SKILL.md"
   for (const command of [

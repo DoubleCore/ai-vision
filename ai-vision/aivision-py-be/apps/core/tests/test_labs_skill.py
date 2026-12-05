@@ -1483,6 +1483,96 @@ class SkillConfigApiTests(SpaceKeyTestCase):
         self.space.save(update_fields=["status"])
         self.assertEqual(self.client.get(base, params).json()["code"], 3001)
 
+    def test_named_otel_loads_are_reported_in_overview_history_and_tags(self):
+        named = {
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": "load_skill",
+            "gen_ai.skill.name": "code-review",
+        }
+        first = _skill_span("named-first", "root", "code-review")
+        first["attributes"] = {**named, "gen_ai.tool.call.arguments": '{"name":"code-review"}'}
+        second = _skill_span("named-second", "root", "code-review", start_offset_ms=200)
+        second["attributes"] = named
+        control = _skill_span("path-control", "root", "code-review", start_offset_ms=50)
+        spans = [first, second, control]
+        for tool, resource in (
+            ("read_skill_resource", "references/policy.md"),
+            ("execute_command", "scripts/check.py"),
+            ("search", None),
+        ):
+            context = _skill_span(tool, "root", "code-review")
+            context["attributes"] = {**named, "gen_ai.tool.name": tool}
+            if resource:
+                context["attributes"]["gen_ai.skill.resource.name"] = resource
+            spans.append(context)
+        url = f"/api/v2/spaces/{self.space.uuid}/labs/skill/observations"
+        window = {
+            "fromTimestamp": "2026-10-01T00:00:00Z",
+            "toTimestamp": "2026-10-31T00:00:00Z",
+        }
+        with patch("apps.core.views.labs_skill.get_default_trace_query_service") as factory:
+            factory.return_value.list_skill_spans.return_value = {
+                "spans": spans,
+                "spanMeta": {"totalItems": len(spans), "totalPages": 1},
+            }
+            overview = self.client.get(url, {**window, "view": "summary"}).json()["data"]
+            history = self.client.get(url, {**window, "history_skill": "code-review"}).json()["data"]
+
+        self.assertEqual(overview["overview"]["calls"], 3)
+        self.assertEqual({row["name"]: row["calls"] for row in overview["skills"]}, {"code-review": 3})
+        self.assertEqual(history["total"], 3)
+        self.assertEqual(
+            [(call["spanId"], call["derived"]) for call in history["calls"]],
+            [("named-second", False), ("path-control", True), ("named-first", False)],
+        )
+        self.assertEqual(trace_skill_tag_changes(spans), (["skill:code-review"], set()))
+
+    def test_named_otel_load_counts_its_linked_entry_only_once(self):
+        load = _skill_span("load", "root", "code-review")
+        load["attributes"] = {
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": "load_skill",
+            "gen_ai.skill.name": "code-review",
+        }
+        entry = _skill_span("entry", "load", "code-review", start_offset_ms=10)
+        url = f"/api/v2/spaces/{self.space.uuid}/labs/skill/observations"
+        window = {
+            "fromTimestamp": "2026-10-01T00:00:00Z",
+            "toTimestamp": "2026-10-31T00:00:00Z",
+        }
+        reverse = [{"traceId": "t", "spanId": "entry"}]
+        for load_links, entry_links, classification, expected in (
+            ([], [{"trace_id": "t", "span_id": "load"}], {}, ["load"]),
+            (reverse, [], {}, ["load"]),
+            (reverse, [], {"agentic.tool.type": "skill", "agentic.tool.derived": True}, ["load"]),
+            ([], [{"trace_id": "other-trace", "span_id": "load"}], {}, ["entry", "load"]),
+        ):
+            with self.subTest(load_links=load_links, entry_links=entry_links, classification=classification):
+                with patch("apps.core.views.labs_skill.get_default_trace_query_service") as factory:
+                    factory.return_value.list_skill_spans.return_value = {
+                        "spans": [
+                            {**entry, "links": entry_links},
+                            {**load, "links": load_links, "attributes": {**load["attributes"], **classification}},
+                        ],
+                        "spanMeta": {"totalItems": 2, "totalPages": 1},
+                    }
+                    overview = self.client.get(url, {**window, "view": "summary"}).json()["data"]
+                    history = self.client.get(url, {**window, "history_skill": "code-review"}).json()["data"]
+                self.assertEqual(overview["overview"]["calls"], len(expected))
+                self.assertEqual(history["total"], len(expected))
+                self.assertEqual([call["spanId"] for call in history["calls"]], expected)
+
+    def test_named_otel_load_arguments_do_not_override_the_report(self):
+        load = _skill_span("named-arguments", "root", "code-review")
+        load["attributes"] = {
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": "load_skill",
+            "gen_ai.skill.name": "code-review",
+            "gen_ai.tool.call.arguments": '{"source":"command_path_fallback","command":"review"}',
+        }
+        self.assertEqual(_skill_span_info(load), ("code-review", False))
+        self.assertEqual(trace_skill_tag_changes([load]), (["skill:code-review"], set()))
+
     def test_observation_summary_preserves_overview_and_history(self):
         url = f"/api/v2/spaces/{self.space.uuid}/labs/skill/observations"
         params = {
@@ -1556,53 +1646,63 @@ class SkillConfigApiTests(SpaceKeyTestCase):
             [("read", "ok")],
         )
 
-    def test_linked_openclaw_read_is_attributed_to_its_half_open_window(self):
+    def test_linked_skill_usage_belongs_to_the_owners_half_open_window(self):
         url = f"/api/v2/spaces/{self.space.uuid}/labs/skill/observations"
-        read, marker = _openclaw_skill_pair('{"path":"/skills/weather/SKILL.md"}')
-        starts = {
-            "read": "2026-10-16T19:42:12.796Z",
-            "load": "2026-10-16T19:42:12.797Z",
+        openclaw_read, marker = _openclaw_skill_pair('{"path":"/skills/weather/SKILL.md"}')
+        load = _skill_span("load", "root", "code-review")
+        load["attributes"] = {
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": "load_skill",
+            "gen_ai.skill.name": "code-review",
         }
-        for span in (read, marker):
-            span["start_time_unix_nano"] = starts[span["span_id"]]
-            span["end_time_unix_nano"] = starts[span["span_id"]]
+        entry = _skill_span("entry", "load", "code-review")
+        entry["links"] = [{"trace_id": "t", "span_id": "load"}]
+        entry["linked_skill_loads"] = [load["attributes"]]
+        independent = {**entry, "span_id": "independent", "links": []}
+        independent["linked_skill_loads"] = [{**load["attributes"], "gen_ai.skill.name": "different-skill"}]
 
-        def window(**kwargs):
-            params = kwargs["query_params"]
-            spans = [span for span in (read, marker) if params["from"] <= starts[span["span_id"]] < params["to"]]
-            return {"spans": spans, "spanMeta": {"totalItems": len(spans), "totalPages": 1}}
+        before, split, after = "2026-10-16T00:00:00Z", "2026-10-17T00:00:00Z", "2026-10-18T00:00:00Z"
+        for product, name, owner, evidence in (
+            ("OpenClaw", "weather", openclaw_read, marker),
+            ("Codex", "code-review", load, entry),
+        ):
+            split_ns = timestamp_ns(split)
+            owner.update(start_time_unix_nano=split_ns - 1_000_000, end_time_unix_nano=split_ns + 2_000_000)
+            evidence.update(start_time_unix_nano=split_ns, end_time_unix_nano=split_ns + 1_000_000)
+            candidates = [owner, evidence]
 
-        with patch("apps.core.views.labs_skill.get_default_trace_query_service") as factory:
-            service = factory.return_value
-            service.list_skill_spans.side_effect = window
-            service.get_skill_source_spans.return_value = {"spans": [read]}
-            for start, end, expected in (
-                ("2026-10-16T19:42:12.795Z", "2026-10-16T19:42:12.798Z", 1),
-                ("2026-10-16T19:42:12.795Z", starts["load"], 1),
-                (starts["load"], "2026-10-16T19:42:12.798Z", 0),
-            ):
-                with self.subTest(start=start, end=end):
+            def window(*, query_params, **kwargs):
+                start_ns, end_ns = (timestamp_ns(query_params[key]) for key in ("from", "to"))
+                spans = [span for span in candidates if start_ns <= span["start_time_unix_nano"] < end_ns]
+                return {"spans": spans, "spanMeta": {"totalItems": len(spans), "totalPages": 1}}
+
+            def assert_window(start, end, expected_ids):
+                with self.subTest(product=product, start=start, end=end, expected_ids=expected_ids):
                     params = {
                         "fromTimestamp": start, "toTimestamp": end,
-                        "agent_product": "OpenClaw", "agent_uuid": "agent-1",
+                        "agent_product": product, "agent_uuid": "agent-1", "source_system": "signoz",
                     }
-                    overview = self.client.get(url, {**params, "view": "summary"}).json()
-                    self.assertEqual(overview["code"], 0)
-                    self.assertEqual(overview["data"]["overview"]["calls"], expected)
-                    response = self.client.get(url, {**params, "history_skill": "weather", "source_system": "signoz"})
-                    self.assertEqual(response.json()["code"], 0)
-                    data = response.json()["data"]
-                    self.assertEqual(data["total"], expected)
-                    if expected:
-                        self.assertEqual(data["calls"][0]["spanId"], "read")
-            self.assertEqual(service.get_skill_source_spans.call_count, 2)
-            self.assertEqual(service.get_skill_source_spans.call_args.kwargs["source_system_override"], "signoz")
-            for lookup_call in service.get_skill_source_spans.call_args_list:
-                lookup = lookup_call.kwargs
-                self.assertEqual(lookup["space"], self.space)
-                self.assertEqual((lookup["trace_id"], lookup["span_ids"]), ("t", ["read"]))
-                self.assertEqual(lookup["query_params"]["agent_product"], "OpenClaw")
-                self.assertEqual(lookup["query_params"]["agent_uuid"], "agent-1")
+                    overview = self.client.get(url, {**params, "view": "summary"})
+                    history = self.client.get(url, {**params, "history_skill": name})
+                    self.assertEqual(overview.data["code"], 0, overview.data)
+                    self.assertEqual(history.data["code"], 0, history.data)
+                    self.assertEqual(overview.data["data"]["overview"]["calls"], len(expected_ids))
+                    data = history.data["data"]
+                    self.assertEqual(data["total"], len(expected_ids))
+                    self.assertEqual([call["spanId"] for call in data["calls"]], expected_ids)
+
+            with patch("apps.core.views.labs_skill.get_default_trace_query_service") as factory:
+                service = factory.return_value
+                service.list_skill_spans.side_effect = window
+                service.get_skill_source_spans.return_value = {"spans": [openclaw_read]}
+                assert_window(before, after, [owner["span_id"]])
+                assert_window(before, split, [owner["span_id"]])
+                assert_window(split, after, [])
+                if product == "Codex":
+                    independent.update(start_time_unix_nano=split_ns, end_time_unix_nano=split_ns + 1_000_000)
+                    candidates.append(independent)
+                    assert_window(split, after, ["independent"])
+                    service.get_skill_source_spans.assert_not_called()
 
     def test_marker_only_candidate_uses_an_authorized_in_window_source(self):
         url = f"/api/v2/spaces/{self.space.uuid}/labs/skill/observations"

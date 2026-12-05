@@ -708,20 +708,16 @@ export function resolveSkillSpanInfo(
   if (text(attrs, "agentic.tool.type")?.toLowerCase() === "skill") {
     if (isFallbackInvocation(attrs)) return null
     return {
-      name:
-        text(attrs, "agentic.tool.name") ??
-        text(attrs, "gen_ai.skill.name") ??
-        text(attrs, "agentic.skill.name"),
+      name: reportedSkillName(attrs),
       id: text(attrs, "agentic.tool.id"),
       derived: isTrue(attrs["agentic.tool.derived"]),
     }
   }
-  // Native: aicoder-style storage columns.
-  const storedName = text(attrs, "agentic.skill.name")
-  if (storedName) {
+  const reportedName = reportedSkillName(attrs)
+  if (reportedName) {
     if (isFallbackInvocation(attrs)) return null
     return {
-      name: storedName,
+      name: reportedName,
       id: text(attrs, "agentic.skill.id"),
       derived: false,
     }
@@ -795,6 +791,7 @@ const SKILL_FALLBACK_SOURCES = new Set(["command_path_fallback"])
 function isFallbackInvocation(attrs: Record<string, unknown>): boolean {
   const source = text(attrs, "agentic.skill.invocation.source")
   if (source) return SKILL_FALLBACK_SOURCES.has(source)
+  if (otelSkillLoadName(attrs)) return false
   for (const key of ARGUMENT_KEYS) {
     const value = attrs[key]
     if (typeof value !== "string" || !value.trim()) continue
@@ -811,7 +808,7 @@ function isFallbackInvocation(attrs: Record<string, unknown>): boolean {
 }
 
 /**
- * Name from the plugin's own report (recognition branches 1 and 2 only).
+ * Name from an explicit Skill report, including OpenTelemetry loads.
  * Native records are authoritative — except command-path fallbacks, whose
  * arguments carry no command text to re-judge; they re-enter through the
  * gated shape branch on the exec TOOL span instead. Never consult the
@@ -822,17 +819,29 @@ export function nativeSkillName(
   attrs: Record<string, unknown> | undefined
 ): string | null {
   if (!attrs) return null
-  let name: string | null = null
+  const name = reportedSkillName(attrs)
+  if (!name || isFallbackInvocation(attrs)) return null
+  return name
+}
+
+function reportedSkillName(attrs: Record<string, unknown>): string | null {
   if (text(attrs, "agentic.tool.type")?.toLowerCase() === "skill") {
-    name =
+    return (
       text(attrs, "agentic.tool.name") ??
       text(attrs, "gen_ai.skill.name") ??
       text(attrs, "agentic.skill.name")
-  } else {
-    name = text(attrs, "agentic.skill.name")
+    )
   }
-  if (!name || isFallbackInvocation(attrs)) return null
-  return name
+  return text(attrs, "agentic.skill.name") ?? otelSkillLoadName(attrs)
+}
+
+function otelSkillLoadName(attrs: Record<string, unknown>): string | null {
+  if (
+    attrs["gen_ai.operation.name"] === "execute_tool" &&
+    attrs["gen_ai.tool.name"] === "load_skill"
+  )
+    return text(attrs, "gen_ai.skill.name")
+  return null
 }
 
 type SkillOutcomeSpan = Pick<OTelSpan, "attributes" | "resource" | "status">
@@ -964,7 +973,7 @@ function skillReadOutcome(
   output: unknown
 ): "ok" | "error" | "unknown" | null {
   const attrs = span.attributes ?? {}
-  if (!isSkillToolSpan(attrs)) return null
+  if (otelSkillLoadName(attrs) || !isSkillToolSpan(attrs)) return null
   const codexShell = isCodexShell(span, attrs)
   const shell = isSkillShell(span, attrs)
   const reported = nativeSkillName(attrs)
@@ -1245,16 +1254,11 @@ interface SkillRelatedSpans {
 }
 
 function spansLinked(first: OTelSpan, second: OTelSpan): boolean {
-  const targets = (source: OTelSpan, target: OTelSpan) =>
-    source.links?.some((link) => {
-      if (!link || typeof link !== "object") return false
-      const value = link as Record<string, unknown>
-      return (
-        (value.trace_id ?? value.traceId) === target.trace_id &&
-        (value.span_id ?? value.spanId) === target.span_id
-      )
-    })
-  return Boolean(targets(first, second) || targets(second, first))
+  return (
+    first.trace_id === second.trace_id &&
+    (skillLinkTargetIds(first).has(second.span_id) ||
+      skillLinkTargetIds(second).has(first.span_id))
+  )
 }
 
 function linkedSkillSpans(span: OTelSpan, traceSpans: OTelSpan[]) {
@@ -1654,6 +1658,7 @@ export function resolveCountedSkillSpans<
   const failedReads: T[] = []
   const derivedIntervals = new Map<string, [number, number][]>()
   const spansByTrace = new Map<string, Map<string, T>>()
+  const namedLoads = new Set<T>()
   const recognized = new Map<
     T,
     { name: string; derived: boolean; native: boolean }
@@ -1676,12 +1681,19 @@ export function resolveCountedSkillSpans<
     if (usage === "unconfirmed") continue
     const native = Boolean(nativeSkillName(attrs))
     recognized.set(span, { name: info.name, derived: info.derived, native })
+    if (native && otelSkillLoadName(attrs) === info.name) namedLoads.add(span)
   }
 
   const mergedMarkers = new Set<T>()
   const linkedNames = new Map<T, string>()
   for (const [marker, { name, derived, native }] of recognized) {
-    if (!native || !derived || !marker.trace_id || !Array.isArray(marker.links))
+    if (
+      !native ||
+      !derived ||
+      namedLoads.has(marker) ||
+      !marker.trace_id ||
+      !Array.isArray(marker.links)
+    )
       continue
     const byId = spansByTrace.get(marker.trace_id)
     const sourceCallId = producerReadCallId(marker.attributes ?? {})
@@ -1714,8 +1726,35 @@ export function resolveCountedSkillSpans<
   for (const [read, name] of linkedNames) {
     recognized.set(read, { name, derived: true, native: false })
   }
+  const ownedEntries = new Set<T>()
+  for (const load of namedLoads) {
+    if (!load.trace_id) continue
+    const byId = spansByTrace.get(load.trace_id)
+    const name = recognized.get(load)?.name
+    for (const id of skillLinkTargetIds(load)) {
+      const entry = byId?.get(id)
+      const info = entry && recognized.get(entry)
+      if (entry && info && !info.native && info.name === name)
+        ownedEntries.add(entry)
+    }
+  }
   for (const [span, { name, native }] of recognized) {
     if (native) continue
+    const byId = span.trace_id && spansByTrace.get(span.trace_id)
+    if (byId && namedLoads.size && !ownedEntries.has(span)) {
+      for (const id of skillLinkTargetIds(span)) {
+        const load = byId.get(id)
+        if (
+          load &&
+          namedLoads.has(load) &&
+          recognized.get(load)?.name === name
+        ) {
+          ownedEntries.add(span)
+          break
+        }
+      }
+    }
+    if (ownedEntries.has(span)) continue
     const intervals = derivedIntervals.get(name) ?? []
     intervals.push(spanIntervalMs(span))
     derivedIntervals.set(name, intervals)
@@ -1724,11 +1763,14 @@ export function resolveCountedSkillSpans<
   const nativeSeen = new Set<string>()
   for (const span of spans) {
     const info = recognized.get(span)
-    if (!info || mergedMarkers.has(span)) continue
+    if (!info || mergedMarkers.has(span) || ownedEntries.has(span)) continue
     const { name, derived, native } = info
     if (native) {
       if (!derived) nativeSeen.add(name)
-      if (!(derived && Array.isArray(span.links) && span.links.length)) {
+      if (
+        !namedLoads.has(span) &&
+        !(derived && Array.isArray(span.links) && span.links.length)
+      ) {
         const interval = spanIntervalMs(span)
         if (
           (derivedIntervals.get(name) ?? []).some((readInterval) =>

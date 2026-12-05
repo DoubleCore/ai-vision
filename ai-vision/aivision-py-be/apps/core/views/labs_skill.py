@@ -25,6 +25,7 @@ from ..trace_query.semantics.skill_recognition import (
     _attribute_text,
     _is_codex_shell,
     _native_skill_name,
+    _otel_skill_load_name,
     _skill_read_outcome,
     _skill_span_info,
 )
@@ -60,6 +61,16 @@ def _span_parent_id(span: dict) -> str:
         if isinstance(value, str) and value:
             return value
     return ""
+
+
+def _has_linked_named_load(span: dict, name: str) -> bool:
+    linked_loads = span.get("linked_skill_loads")
+    return isinstance(linked_loads, list) and any(
+        isinstance(attributes, dict)
+        and _otel_skill_load_name(attributes) == name
+        and _native_skill_name(attributes) == name
+        for attributes in linked_loads
+    )
 
 
 def _span_time_ms(value: object) -> float:
@@ -289,6 +300,8 @@ def _scan_skill_window(
         linked_names: dict[str, str] = {}
         info_by_id: dict[str, tuple[str, bool]] = {}
         derived_intervals: dict[str, list[tuple[float, float] | None]] = {}
+        named_loads: dict[str, str] = {}
+        linked_entries: set[tuple[str, str]] = set()
         for span_id, span in span_by_id.items():
             info = _skill_span_info(span)
             if not info or not info[0]:
@@ -300,12 +313,22 @@ def _scan_skill_window(
             if read == "unknown":
                 continue
             recognized[span_id] = (info, reported, read == "error")
+            if (
+                reported and read != "error" and span_id and span_id not in lookahead_markers
+                and _otel_skill_load_name(span["attributes"]) == info[0]
+            ):
+                named_loads[span_id] = info[0]
+                linked_entries.update(
+                    (target_id, info[0]) for target_id in _linked_span_ids(span, trace_id)
+                )
 
         for marker_id, (info, reported, failed_read) in recognized.items():
             name, derived = info
             if not (reported and derived) or failed_read:
                 continue
             marker = span_by_id[marker_id]
+            if marker_id in named_loads:
+                continue
             target_ids = _linked_span_ids(marker, trace_id)
             source_call_id = _producer_read_call_id(marker["attributes"])
             matches = []
@@ -361,24 +384,32 @@ def _scan_skill_window(
 
         if len(span_by_id) > len(lookahead_markers) or not lookahead_markers:
             scanned += 1
+        owned_entries = set()
         for span_id, (info, reported, failed_read) in recognized.items():
             if failed_read or span_id in lookahead_markers:
                 continue
+            span = span_by_id[span_id]
+            name = info[0]
             info_by_id[span_id] = info
+            if not reported and (
+                _has_linked_named_load(span, name)
+                or (span_id, name) in linked_entries
+                or any(named_loads.get(target_id) == name for target_id in _linked_span_ids(span, trace_id))
+            ):
+                owned_entries.add(span_id)
+                continue
             if reported:
                 if not info[1]:
-                    native_seen.add(info[0])
+                    native_seen.add(name)
             else:
-                derived_intervals.setdefault(info[0], []).append(
-                    _span_interval_ms(span_by_id[span_id])
-                )
+                derived_intervals.setdefault(name, []).append(_span_interval_ms(span))
 
         for span_id, (info, reported, failed_read) in recognized.items():
-            if span_id in merged_markers or span_id in lookahead_markers:
+            if span_id in merged_markers or span_id in lookahead_markers or span_id in owned_entries:
                 continue
             span = span_by_id[span_id]
             name, derived = info
-            if reported and not failed_read:
+            if reported and not failed_read and _otel_skill_load_name(span["attributes"]) != name:
                 links = span.get("links")
                 if not (derived and isinstance(links, list) and links):
                     interval = _span_interval_ms(span)
