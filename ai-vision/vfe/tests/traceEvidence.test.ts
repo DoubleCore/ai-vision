@@ -1931,6 +1931,7 @@ test("selected span detail is isolated inside a boundary while navigation stays 
       useEffect() {},
       useLayoutEffect() {},
       useRef: () => ({ current: null }),
+      useId: () => "fixture-trace-evidence-read",
     },
   })
   const { NativeTraceDetail } = harness.load<{ NativeTraceDetail: Component }>(
