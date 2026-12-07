@@ -29,7 +29,7 @@ export function uiText(language: string, key: string): string {
   return value
 }
 
-export async function dismissSessionOnUrlUpdate(page: Page, id: string) {
+export async function dismissSessionOnUrlUpdate(page: Page, sessionId: string) {
   await page.evaluate((sessionId) => {
     const replaceState = history.replaceState
     history.replaceState = function (data, unused, url) {
@@ -50,7 +50,7 @@ export async function dismissSessionOnUrlUpdate(page: Page, id: string) {
           document.documentElement.dataset.sessionEscapeHandled = "true"
       })
     }
-  }, id)
+  }, sessionId)
 }
 
 const time = (ms: number) => new Date(Date.UTC(2026, 9, 16) + ms).toISOString()

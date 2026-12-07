@@ -126,6 +126,7 @@ interface ContentSearchRequest {
 }
 
 import {
+  computeTraceDetailTimeWindow,
   createLatestSearchParams,
   parseNanoToMs,
   parseTraceListFilters,
@@ -149,8 +150,6 @@ import {
   type TraceListRefresh,
   type TraceListWindow,
 } from "@/agents/traces/useTraceListRefresh"
-
-const DETAIL_PADDING_MS = 10 * 60 * 1000
 
 const TRACE_ROW_DENSITY_CONFIG: Record<
   TraceRowDensity,
@@ -387,6 +386,7 @@ export default function NativeTracePage({
     setView(newView)
     if (newView === "session" && limit > 50) setLimit(50)
     setPage(1)
+    return supported
   }
 
   const switchView = (newView: TraceViewMode) => {
@@ -405,7 +405,7 @@ export default function NativeTracePage({
     sourceWindow?: NonNullable<NativeTracePageProps["selectedTraceTimeRange"]>
   ) => {
     setFocusSpanId(spanId ?? null)
-    changeView("trace")
+    const traceFilters = changeView("trace")
     detailNavigation.openRelated({ kind: "trace", id: traceId })
     const startMs = createdAt ? Date.parse(createdAt) : Number.NaN
     onTraceSelect?.(
@@ -413,7 +413,8 @@ export default function NativeTracePage({
       Number.isFinite(startMs) ? startMs : undefined,
       undefined,
       sourceWindow,
-      spanId
+      spanId,
+      traceFilters
     )
   }
 
@@ -936,6 +937,7 @@ export default function NativeTracePage({
   )
 
   const traceIoWindow = data?.listWindow ?? listWindow
+  const [rowWindowFrom, rowWindowTo] = traceIoWindow
   // Keep hydrated cells in the window of the rows currently displayed.
   const { data: ioData, isFetching: traceIoLoading } = useTraceListDetailsQuery(
     {
@@ -950,8 +952,8 @@ export default function NativeTracePage({
         fetchNativeTraceIOBatch(spaceId, {
           traceIds,
           preview_only: "1",
-          from: traceIoWindow[0],
-          to: traceIoWindow[1],
+          from: rowWindowFrom,
+          to: rowWindowTo,
           agent_product: agentProduct || undefined,
           agent_uuid: agentUuid || undefined,
           sourceSystem,
@@ -1080,6 +1082,26 @@ export default function NativeTracePage({
     return sorted
   }, [traces, sortField, sortOrder])
 
+  const openListTrace = (trace: NativeTraceListItem) => {
+    // Pin the window that produced this row, even during a rolling refresh.
+    const bounds = { from: rowWindowFrom, to: rowWindowTo }
+    const start = parseNanoToMs(trace.start_time_unix_nano)
+    const timeRange =
+      start === null
+        ? bounds
+        : computeTraceDetailTimeWindow(
+            start,
+            parseNanoToMs(trace.end_time_unix_nano),
+            bounds
+          )
+    detailNavigation.openFromList({
+      kind: "trace",
+      id: trace.trace_id,
+      timeRange,
+    })
+    onTraceSelect?.(trace.trace_id, timeRange)
+  }
+
   const detailTimeRange = useMemo<{
     from: string | undefined
     to: string | undefined
@@ -1092,25 +1114,31 @@ export default function NativeTracePage({
         to: selectedTraceTimeRange.to,
       }
 
-    const item = traces.find((t) => t.trace_id === selectedTraceId)
-    if (!item?.start_time_unix_nano) {
+    if (currentDetail?.timeRange) {
       return {
-        from: selectedTraceTimeRange?.from,
-        to: selectedTraceTimeRange?.to,
+        from: currentDetail.timeRange.from,
+        to: currentDetail.timeRange.to,
       }
     }
-    const startMs = parseNanoToMs(item.start_time_unix_nano)
-    if (startMs === null || isNaN(startMs))
-      return { from: undefined, to: undefined }
-    const endMs = item.end_time_unix_nano
-      ? parseNanoToMs(item.end_time_unix_nano)
-      : null
-    const effectiveEnd = endMs !== null && !isNaN(endMs) ? endMs : startMs
+
+    const item = traces.find((t) => t.trace_id === selectedTraceId)
+    const start = parseNanoToMs(item?.start_time_unix_nano)
+    if (start !== null)
+      return computeTraceDetailTimeWindow(
+        start,
+        parseNanoToMs(item?.end_time_unix_nano)
+      )
     return {
-      from: new Date(startMs - DETAIL_PADDING_MS).toISOString(),
-      to: new Date(effectiveEnd + DETAIL_PADDING_MS).toISOString(),
+      from: selectedTraceTimeRange?.from,
+      to: selectedTraceTimeRange?.to,
     }
-  }, [selectedTraceId, selectedTraceIdProp, selectedTraceTimeRange, traces])
+  }, [
+    currentDetail,
+    selectedTraceId,
+    selectedTraceIdProp,
+    selectedTraceTimeRange,
+    traces,
+  ])
 
   const handleSort = (field: SortField) => {
     if (sortField === field) {
@@ -1835,23 +1863,7 @@ export default function NativeTracePage({
                                   }
                                 : undefined
                             }
-                            onClick={() => {
-                              const startMs = parseNanoToMs(
-                                trace.start_time_unix_nano
-                              )
-                              const endMs = trace.end_time_unix_nano
-                                ? parseNanoToMs(trace.end_time_unix_nano)
-                                : null
-                              detailNavigation.openFromList({
-                                kind: "trace",
-                                id: traceId,
-                              })
-                              onTraceSelect?.(
-                                traceId,
-                                startMs ?? undefined,
-                                endMs
-                              )
-                            }}
+                            onClick={() => openListTrace(trace)}
                             cellPadding={densityConfig.cellPaddingClassName}
                             textLines={densityConfig.textLines}
                             desensitized={desensitized}
@@ -2200,8 +2212,15 @@ export default function NativeTracePage({
               }}
               onNavigateToTrace={(traceId, startMs, endMs) => {
                 setIsSessionFullscreen(false)
-                changeView("trace")
-                onTraceSelect?.(traceId, startMs, endMs, sessionTimeRange)
+                const traceFilters = changeView("trace")
+                onTraceSelect?.(
+                  traceId,
+                  startMs,
+                  endMs,
+                  sessionTimeRange,
+                  undefined,
+                  traceFilters
+                )
                 detailNavigation.openRelated({ kind: "trace", id: traceId })
               }}
             />
