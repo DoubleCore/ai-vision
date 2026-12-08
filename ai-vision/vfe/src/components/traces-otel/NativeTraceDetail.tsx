@@ -2233,21 +2233,23 @@ function TracePreview({
       </TraceEnhancedContent>
       {contentMode === "enhanced" && onViewProcess ? (
         <>
-          <TraceOverviewValue
-            value={
-              outputData === null &&
-              semantics &&
-              !["available", "empty"].includes(semantics.outputState)
-                ? undefined
-                : outputData
-            }
-            title={t("nativeSpanUsage.output")}
-            onViewSource={
-              onViewOutput && outputSourceSpanId
-                ? () => onViewOutput(outputData, outputSourceSpanId!)
-                : undefined
-            }
-          />
+          {!outline && (
+            <TraceOverviewValue
+              value={
+                outputData === null &&
+                semantics &&
+                !["available", "empty"].includes(semantics.outputState)
+                  ? undefined
+                  : outputData
+              }
+              title={t("nativeSpanUsage.output")}
+              onViewSource={
+                onViewOutput && outputSourceSpanId
+                  ? () => onViewOutput(outputData, outputSourceSpanId!)
+                  : undefined
+              }
+            />
+          )}
           <div
             className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2"
             data-overview-process-link
@@ -2266,7 +2268,7 @@ function TracePreview({
             </Button>
           </div>
         </>
-      ) : (
+      ) : outline ? null : (
         <IOSection
           title={t("nativeSpanUsage.output")}
           data={
@@ -2314,9 +2316,14 @@ function TracePreview({
               `traceLabels.rootSelection.${semantics.rootSelectionReason.replace(/^trace_root:/, "")}`,
               { defaultValue: semantics.rootSelectionReason }
             )}
-          </span>{" "}
-          · {t("traceLabels.outputState")}:{" "}
-          {t(`traceLabels.ioState.${semantics.outputState}`)}
+          </span>
+          {!outline && (
+            <>
+              {" "}
+              · {t("traceLabels.outputState")}:{" "}
+              {t(`traceLabels.ioState.${semantics.outputState}`)}
+            </>
+          )}
           {semantics.missingParentIds.length > 0 &&
             ` · ${t("traceLabels.missingParents")}: ${semantics.missingParentIds.join(", ")}`}
         </p>
