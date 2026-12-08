@@ -121,7 +121,8 @@ jobs:
            format('framework-e2e-frontend-{0}-{1}-{2}', github.run_id, github.run_attempt, strategy.job-index) }}
       queue: max
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # Hosted macOS can need longer for the same frontend suite.
+    timeout-minutes: ${{ matrix.os == 'macos-26' && 30 || 15 }}
     defaults:
       run:
         working-directory: ai-vision/vfe
