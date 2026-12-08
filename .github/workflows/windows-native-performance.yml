@@ -8,6 +8,7 @@ permissions:
 
 jobs:
   performance:
+    if: github.ref_name != 'test/codex-windows-desktop'
     name: ${{ matrix.name }}
     runs-on: windows-2025
     timeout-minutes: 20
@@ -63,3 +64,100 @@ jobs:
           log="$RUNNER_TEMP/native-hook-performance.log"
           "${cargo_test[@]}" --test "$TEST_TARGET" "$TEST_NAME" -- --exact --nocapture | tee "$log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+
+  desktop:
+    if: github.ref_name == 'test/codex-windows-desktop'
+    name: Official Codex Windows desktop startup
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install and start the official Windows app
+        shell: powershell
+        run: |
+          if ($env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            throw 'This experiment requires a fresh GitHub-hosted Windows x64 runner.'
+          }
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) {
+            throw 'The checked-out source does not match this CI run.'
+          }
+          $evidence = Join-Path $env:RUNNER_TEMP 'codex-desktop-proof'
+          New-Item -ItemType Directory -Path $evidence -Force | Out-Null
+          ./scripts/ci/codex_windows_desktop_probe.ps1 -ReceiptPath (Join-Path $evidence 'receipt.json')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: codex-windows-desktop-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codex-desktop-proof/
+          if-no-files-found: error
+          retention-days: 7
+
+  runtime:
+    if: github.ref_name == 'test/codex-windows-desktop'
+    name: Official Codex CLI and App Server telemetry
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: aivision-cli/go.mod
+          cache: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Build the opt-in installer
+        shell: pwsh
+        working-directory: aivision-cli
+        run: go build -mod=vendor -tags windows_codex_connect -o "$env:RUNNER_TEMP/aiv-codex.exe" .
+      - name: Build the telemetry hook
+        shell: pwsh
+        run: |
+          cargo build --locked --manifest-path ai-vision/agent-plugins/codex/cdxhooks/Cargo.toml `
+            --no-default-features --features common --bin cdxhooks --jobs 2 --target-dir "$env:RUNNER_TEMP/cdxhooks-target"
+      - name: Install pinned test dependencies
+        shell: pwsh
+        run: |
+          $requirements = 'ai-vision/agent-plugins/tests/native_agent_e2e/requirements.txt'
+          $dependencies = Get-Content $requirements | Where-Object { $_ -match '^(httpx|opentelemetry-proto|protobuf)==' }
+          if ($dependencies.Count -ne 3) { throw 'Expected the three pinned OTLP test dependencies.' }
+          python -m pip install @dependencies
+      - name: Run official Codex CLI and check its Trace
+        id: cli
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          python scripts/ci/codex_windows_app_server_probe.py --driver cli --repo . `
+            --cli "$env:RUNNER_TEMP/aiv-codex.exe" --hook "$env:RUNNER_TEMP/cdxhooks-target/debug/cdxhooks.exe" `
+            --receipt "$env:RUNNER_TEMP/codex-cli-probe.json"
+      - name: Run official Codex App Server and check its Trace
+        id: app-server
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          python scripts/ci/codex_windows_app_server_probe.py --driver app-server --repo . `
+            --cli "$env:RUNNER_TEMP/aiv-codex.exe" --hook "$env:RUNNER_TEMP/cdxhooks-target/debug/cdxhooks.exe" `
+            --receipt "$env:RUNNER_TEMP/codex-app-server-probe.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: codex-windows-runtime-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codex-*-probe.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Check both runtime probe outcomes
+        if: always()
+        shell: pwsh
+        env:
+          CLI_RESULT: ${{ steps.cli.outcome }}
+          APP_SERVER_RESULT: ${{ steps.app-server.outcome }}
+        run: |
+          "Codex CLI: $env:CLI_RESULT" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "Codex App Server: $env:APP_SERVER_RESULT" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          if ($env:CLI_RESULT -ne 'success' -or $env:APP_SERVER_RESULT -ne 'success') { exit 1 }
