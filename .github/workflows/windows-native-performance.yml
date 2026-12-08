@@ -65,38 +65,9 @@ jobs:
           "${cargo_test[@]}" --test "$TEST_TARGET" "$TEST_NAME" -- --exact --nocapture | tee "$log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
 
-  desktop:
-    if: github.ref_name == 'test/codex-windows-desktop'
-    name: Official Codex Windows desktop startup
-    runs-on: windows-2025
-    timeout-minutes: 18
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - name: Install and start the official Windows app
-        shell: powershell
-        run: |
-          if ($env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
-            throw 'This experiment requires a fresh GitHub-hosted Windows x64 runner.'
-          }
-          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) {
-            throw 'The checked-out source does not match this CI run.'
-          }
-          $evidence = Join-Path $env:RUNNER_TEMP 'codex-desktop-proof'
-          New-Item -ItemType Directory -Path $evidence -Force | Out-Null
-          ./scripts/ci/codex_windows_desktop_probe.ps1 -ReceiptPath (Join-Path $evidence 'receipt.json')
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: codex-windows-desktop-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/codex-desktop-proof/
-          if-no-files-found: error
-          retention-days: 7
-
   runtime:
     if: github.ref_name == 'test/codex-windows-desktop'
-    name: Official Codex CLI and App Server telemetry
+    name: Current Codex CLI and installed desktop backend
     runs-on: windows-2025
     timeout-minutes: 30
     env:
@@ -133,7 +104,7 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
-          python scripts/ci/codex_windows_app_server_probe.py --driver cli --repo . `
+          python scripts/ci/codex_windows_app_server_probe.py --driver cli --codex-release 0.174.0 --repo . `
             --cli "$env:RUNNER_TEMP/aiv-codex.exe" --hook "$env:RUNNER_TEMP/cdxhooks-target/debug/cdxhooks.exe" `
             --receipt "$env:RUNNER_TEMP/codex-cli-probe.json"
       - name: Run official Codex App Server and check its Trace
@@ -141,23 +112,61 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
-          python scripts/ci/codex_windows_app_server_probe.py --driver app-server --repo . `
+          python scripts/ci/codex_windows_app_server_probe.py --driver app-server --codex-release 0.174.0 --repo . `
             --cli "$env:RUNNER_TEMP/aiv-codex.exe" --hook "$env:RUNNER_TEMP/cdxhooks-target/debug/cdxhooks.exe" `
             --receipt "$env:RUNNER_TEMP/codex-app-server-probe.json"
+      - name: Install and start the official Windows app
+        id: desktop-install
+        continue-on-error: true
+        shell: powershell
+        run: |
+          if ($env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            throw 'This experiment requires a fresh GitHub-hosted Windows x64 runner.'
+          }
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) {
+            throw 'The checked-out source does not match this CI run.'
+          }
+          $evidence = Join-Path $env:RUNNER_TEMP 'codex-desktop-proof'
+          New-Item -ItemType Directory -Path $evidence -Force | Out-Null
+          ./scripts/ci/codex_windows_desktop_probe.ps1 -ReceiptPath (Join-Path $evidence 'receipt.json')
+      - name: Run the App Server bundled in the installed Windows app
+        id: desktop-server
+        if: steps.desktop-install.outcome == 'success'
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $package = Get-AppxPackage -Name 'OpenAI.Codex'
+          if (-not $package -or -not $package.InstallLocation) {
+            throw 'Expected the OpenAI.Codex package installed in this job.'
+          }
+          $engine = Join-Path $package.InstallLocation 'app/resources/codex.exe'
+          if (-not (Test-Path -LiteralPath $engine -PathType Leaf)) {
+            throw 'The installed Windows app did not expose its bundled Codex runtime.'
+          }
+          python scripts/ci/codex_windows_app_server_probe.py --driver app-server --desktop-host "$engine" --repo . `
+            --cli "$env:RUNNER_TEMP/aiv-codex.exe" --hook "$env:RUNNER_TEMP/cdxhooks-target/debug/cdxhooks.exe" `
+            --receipt "$env:RUNNER_TEMP/codex-bundled-app-server-probe.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: codex-windows-runtime-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/codex-*-probe.json
+          path: |
+            ${{ runner.temp }}/codex-*-probe.json
+            ${{ runner.temp }}/codex-desktop-proof/receipt.json
           if-no-files-found: error
           retention-days: 7
-      - name: Check both runtime probe outcomes
+      - name: Check the Windows probe outcomes
         if: always()
         shell: pwsh
         env:
           CLI_RESULT: ${{ steps.cli.outcome }}
           APP_SERVER_RESULT: ${{ steps.app-server.outcome }}
+          DESKTOP_RESULT: ${{ steps.desktop-install.outcome }}
+          DESKTOP_SERVER_RESULT: ${{ steps.desktop-server.outcome }}
         run: |
           "Codex CLI: $env:CLI_RESULT" | Out-File $env:GITHUB_STEP_SUMMARY -Append
           "Codex App Server: $env:APP_SERVER_RESULT" | Out-File $env:GITHUB_STEP_SUMMARY -Append
-          if ($env:CLI_RESULT -ne 'success' -or $env:APP_SERVER_RESULT -ne 'success') { exit 1 }
+          "Desktop app startup: $env:DESKTOP_RESULT" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "Desktop-bundled App Server: $env:DESKTOP_SERVER_RESULT" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          if ($env:CLI_RESULT -ne 'success' -or $env:APP_SERVER_RESULT -ne 'success' -or
+              $env:DESKTOP_RESULT -ne 'success' -or $env:DESKTOP_SERVER_RESULT -ne 'success') { exit 1 }

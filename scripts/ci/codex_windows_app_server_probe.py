@@ -22,6 +22,8 @@ MODEL = "ci-synthetic-model"
 HOOK_EVENTS = {"userPromptSubmit", "preToolUse", "postToolUse", "stop", "sessionEnd"}
 MODEL_KEY = "AIV_CODEX_PROBE_MODEL_KEY"
 MODEL_TOKEN = "local-probe-fixture"
+LATEST_TESTED_CLI = "0.174.0"
+LATEST_TESTED_CLI_SHA512 = "mtEih+wFTZwiWqY+zpuf7PIknEDUUAob5s3Cr5uRu4YeNYUZr9kJrNEZGLmYLs23gUj4Xu4kja1MpKiEr7DlEQ=="
 
 
 def require(condition, stage, reason):
@@ -229,7 +231,7 @@ def cli_turn(host, workspace, native, env, command, prompt, reply, execute):
     return threads[0]
 
 
-def probe(repository, cli, hook, driver):
+def probe(repository, cli, hook, driver, codex_release, desktop_host):
     # These modules only use the supplied checkout and ephemeral loopback state.
     sys.path[:0] = [str(repository / "scripts/ci"),
                     str(repository / "ai-vision/agent-plugins/tests/native_agent_e2e")]
@@ -239,7 +241,16 @@ def probe(repository, cli, hook, driver):
 
     with tempfile.TemporaryDirectory(prefix="AIV Codex Server ", ignore_cleanup_errors=True) as temp:
         root = Path(temp).resolve()
-        host = smoke.official_codex(root / "codex.exe")
+        if desktop_host is None:
+            if codex_release == LATEST_TESTED_CLI:
+                smoke.CODEX_VERSION = codex_release
+                smoke.CODEX_ARCHIVE = (
+                    f"https://registry.npmjs.org/@openai/codex/-/codex-{codex_release}-win32-x64.tgz"
+                )
+                smoke.CODEX_ARCHIVE_SHA512 = LATEST_TESTED_CLI_SHA512
+            host = smoke.official_codex(root / "codex.exe")
+        else:
+            host = desktop_host.resolve(strict=True)
         native, workspace, home = (root / name for name in ("Isolated Codex profile", "Workspace", "User profile"))
         for directory in (workspace, home):
             directory.mkdir()
@@ -251,7 +262,9 @@ def probe(repository, cli, hook, driver):
         env.update(HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(native))
         env[MODEL_KEY] = MODEL_TOKEN
         version = smoke.execute("official Windows Codex version", [str(host), "--version"], env, root).strip()
-        require(version == f"codex-cli {smoke.CODEX_VERSION}", "Codex version", "unexpected runtime revision")
+        detected = re.fullmatch(r"codex(?:-cli)? (\d+\.\d+\.\d+(?:[+-][\w.+-]+)?)", version)
+        require(detected and (desktop_host is not None or detected[1] == smoke.CODEX_VERSION),
+                "Codex version", "unexpected runtime revision")
         token = uuid4().hex
         prompt, reply = f"Reply once with Windows integration marker {token}.", f"Windows Codex probe {token}"
         with SourceOnboardingServer(smoke.PLUGINS, hook) as collector, \
@@ -296,7 +309,8 @@ def probe(repository, cli, hook, driver):
                     break
                 time.sleep(0.1)
             require(len(matched) == 1, "authenticated OTLP", "expected one Trace for the Codex thread and marker")
-            return {"codex_version": smoke.CODEX_VERSION, "surface": driver,
+            return {"codex_version": detected[1], "surface": driver,
+                    "codex_distribution": "desktop-package" if desktop_host is not None else "official-cli",
                     "host": "windows-x64", "installer": "source", "trusted_hooks": len(HOOK_EVENTS),
                     "trace_count": len(matched), "provider": "loopback-responses",
                     "turn_completed": True, "stop_hook_notification_verified": driver == "app-server"}
@@ -309,8 +323,12 @@ def main():
     parser.add_argument("--hook", type=Path, required=True)
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--driver", choices=("app-server", "cli"), required=True)
+    runtime = parser.add_mutually_exclusive_group()
+    runtime.add_argument("--codex-release", choices=("0.161.0", LATEST_TESTED_CLI), default="0.161.0")
+    runtime.add_argument("--desktop-host", type=Path)
     args = parser.parse_args()
-    receipt = {"surface": args.driver, "result": "failure"}
+    receipt = {"surface": args.driver, "result": "failure",
+               "codex_distribution": "desktop-package" if args.desktop_host is not None else "official-cli"}
     try:
         require(platform.system() == "Windows" and platform.machine().upper() in {"AMD64", "X86_64"},
                 "host", "requires native Windows x64")
@@ -318,7 +336,7 @@ def main():
             require(re.fullmatch(r"[0-9a-f]{40}", revision), "source", "invalid checkout identity")
             receipt["source_sha"] = revision
         receipt.update(probe(args.repo.resolve(strict=True), args.cli.resolve(strict=True),
-                             args.hook.resolve(strict=True), args.driver))
+                             args.hook.resolve(strict=True), args.driver, args.codex_release, args.desktop_host))
         receipt["result"] = "success"
     except RuntimeError as error:
         receipt["failure"] = str(error)
