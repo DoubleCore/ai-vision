@@ -568,10 +568,8 @@ export default function NativeTracePage({
   ])
 
   const serverSortField =
-    sortField === "timestamp" || sortField === "name"
-      ? "start_time_unix_nano"
-      : sortField
-  const serverOrderBy = `${serverSortField}.${sortField === "name" ? "desc" : sortOrder}`
+    sortField === "timestamp" ? "start_time_unix_nano" : sortField
+  const serverOrderBy = `${serverSortField}.${sortOrder}`
 
   const listWindow: TraceListWindow = [fromTimestamp, toTimestamp, refreshTick]
   const timeSelectionKey = listRefresh?.timeSelectionKey ?? pageTimeKey
@@ -771,7 +769,6 @@ export default function NativeTracePage({
     refresh: listRefresh,
     queryKey: view === "trace" ? traceQueryKey : sessionQueryKey,
     fetchStatus: view === "trace" ? traceFetchStatus : sessionFetchStatus,
-    localSort: view === "trace" ? `${sortField}.${sortOrder}` : undefined,
     enabled: listEnabled,
   })
 
@@ -1123,16 +1120,6 @@ export default function NativeTracePage({
     [rawSessions, sessionIoMap]
   )
 
-  const sortedTraces = useMemo(() => {
-    if (sortField !== "name") return traces
-    const sorted = [...traces]
-    sorted.sort((a, b) => {
-      const comparison = (a.name ?? "").localeCompare(b.name ?? "")
-      return sortOrder === "asc" ? comparison : -comparison
-    })
-    return sorted
-  }, [traces, sortField, sortOrder])
-
   const openListTrace = (trace: NativeTraceListItem) => {
     // Pin the window that produced this row, even during a rolling refresh.
     const bounds = { from: rowWindowFrom, to: rowWindowTo }
@@ -1198,12 +1185,7 @@ export default function NativeTracePage({
       setSortField(field)
       setSortOrder("desc")
     }
-    if (
-      field !== "name" ||
-      sortField === "total_tokens" ||
-      sortField === "duration_ms"
-    )
-      setPage(1)
+    setPage(1)
   }
 
   const sortOptions = [
@@ -1231,8 +1213,7 @@ export default function NativeTracePage({
   const activeMeta = view === "trace" ? meta : sessionMeta
   const activeListLoading = view === "trace" ? isLoading : sessionsLoading
   const activeListError = view === "trace" ? tracesError : sessionsError
-  const activeRowCount =
-    view === "trace" ? sortedTraces.length : sessions.length
+  const activeRowCount = view === "trace" ? traces.length : sessions.length
   // Same-selection placeholder data retains pagination metadata only.
   const hasPaginationMeta =
     !!activeMeta &&
@@ -1730,14 +1711,14 @@ export default function NativeTracePage({
                   <Skeleton key={i} className="h-10 w-full" />
                 ))}
               </div>
-            ) : sortedTraces.length === 0 ? (
+            ) : traces.length === 0 ? (
               hasActiveContentSearch ? (
                 <div className="flex min-h-72 flex-col items-center justify-center gap-3 px-6 text-center">
                   <p className="sr-only" role="status" aria-live="polite">
                     {t("traceSearch.completed", {
                       type: activeContentSearchType,
                       keyword: traceSearch.keyword,
-                      count: meta?.totalItems ?? sortedTraces.length,
+                      count: meta?.totalItems ?? traces.length,
                     })}
                   </p>
                   <div className="flex size-12 items-center justify-center rounded-full bg-muted">
@@ -1895,7 +1876,7 @@ export default function NativeTracePage({
                       </tr>
                     </thead>
                     <tbody>
-                      {sortedTraces.map((trace) => {
+                      {traces.map((trace) => {
                         const traceId = trace.trace_id
                         return (
                           <TraceRow
