@@ -101,8 +101,9 @@ push the matching version tag at the accepted `main` commit. The tag run
 qualifies its own build and then waits for approval in the `release` environment.
 
 Formal releases and their previews package the ARM64 macOS CLI and Rust hooks
-on `macos-26`. The workflow checks the shipped binaries for ARM64 and a declared
-deployment target at or below macOS 11.0 before uploading them. Release-tier
+on `macos-26`. Before uploading, the workflow checks ARM64 architecture and
+the declared deployment target: at most macOS 12.0 for the Go CLI and macOS 11.0
+for the Rust hooks. The Go CLI requires macOS 12 Monterey or later. Release-tier
 macOS ARM64 source checks also run on macOS 26, including the Native
 checks and the evidence consumed by Weaver. These source jobs share a
 `queue: max` group and request one hosted macOS ARM64 runner at a time. A failed packaged
