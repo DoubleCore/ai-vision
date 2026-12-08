@@ -1194,8 +1194,12 @@ export default function NativeTracePage({
     ["duration_ms", "traceFilters.duration"],
   ] as const
   const traceCapacityExceeded = isTraceCapacityError(tracesQueryError)
-  const tokenSortCapacityExceeded =
-    traceCapacityExceeded && sortField === "total_tokens"
+  const traceSortCapacityMessage =
+    sortField === "name"
+      ? "traceFilters.nameSortCapacity"
+      : sortField === "total_tokens"
+        ? "traceFilters.tokenSortCapacity"
+        : null
 
   const columns = [
     "Timestamp",
@@ -1675,14 +1679,13 @@ export default function NativeTracePage({
                   <OctagonAlert className="size-5 text-destructive" />
                   <p className="text-sm text-muted-foreground">
                     {t(
-                      tokenSortCapacityExceeded
-                        ? "traceFilters.tokenSortCapacity"
-                        : traceCapacityExceeded
-                          ? "traceFilters.queryCapacity"
-                          : "traceLabels.dataLoadFailed"
+                      traceCapacityExceeded
+                        ? (traceSortCapacityMessage ??
+                            "traceFilters.queryCapacity")
+                        : "traceLabels.dataLoadFailed"
                     )}
                   </p>
-                  {tokenSortCapacityExceeded ? (
+                  {traceCapacityExceeded && traceSortCapacityMessage ? (
                     <Button
                       variant="outline"
                       size="sm"

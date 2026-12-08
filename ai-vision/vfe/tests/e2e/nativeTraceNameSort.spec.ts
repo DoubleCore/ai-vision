@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test"
 import { mcpPage, prepare, uiText } from "./traceLabs.fixtures"
 
-test("desktop Native Trace Name sort orders all matching traces before pagination", async ({
+test("desktop Native Trace Name sort orders across pages and can recover from capacity limits", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
@@ -19,10 +19,17 @@ test("desktop Native Trace Name sort orders all matching traces before paginatio
     ).toISOString(),
   }))
   const requests: { orderBy: string; page: number; limit: number }[] = []
+  let nameSortOverCapacity = false
   await page.route("**/api/v1/spaces/space-a/signoz/traces/list", (route) => {
     const request = route.request().postDataJSON() as (typeof requests)[number]
     requests.push(request)
     const [field, direction] = request.orderBy.split(".")
+    if (nameSortOverCapacity && field === "name") {
+      return route.fulfill({
+        status: 413,
+        json: { code: 3036, message: "Trace query exceeds capacity" },
+      })
+    }
     const sortKey = field === "name" ? "name" : "start_time_unix_nano"
     const sorted = [...traces].sort((a, b) => {
       const comparison = a[sortKey].localeCompare(b[sortKey])
@@ -104,4 +111,18 @@ test("desktop Native Trace Name sort orders all matching traces before paginatio
     })
   await expect(rows).toHaveCount(20)
   await expect(firstName).toHaveText("A")
+
+  nameSortOverCapacity = true
+  await next.click()
+  const sortByTime = page.getByRole("button", {
+    name: uiText("en-US", "traceFilters.sortByTime"),
+    exact: true,
+  })
+  await expect(sortByTime).toBeVisible()
+  await expect(
+    page.getByText(uiText("en-US", "traceFilters.nameSortCapacity"))
+  ).toBeVisible()
+  await sortByTime.click()
+  await expect(rows).toHaveCount(20)
+  await expect(firstName).toHaveText("U")
 })
