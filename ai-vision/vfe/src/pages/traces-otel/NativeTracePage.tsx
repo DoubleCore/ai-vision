@@ -81,7 +81,7 @@ import { TraceRowDensityToggle } from "@/pages/traces-lf/TraceRowDensityToggle"
 import type { TraceRowDensity } from "@/pages/traces-lf/TraceRowDensityToggle"
 
 type TraceViewMode = "trace" | "session"
-type SortField = "timestamp" | "name" | "total_tokens" | "duration_ms"
+type SortField = "timestamp" | "total_tokens" | "duration_ms"
 type SortOrder = "asc" | "desc"
 type ContentSearchErrorKind = "configuration" | "request"
 
@@ -162,7 +162,6 @@ const TRACE_ROW_DENSITY_CONFIG: Record<
 
 const SORTABLE_COLUMNS: Record<string, SortField | undefined> = {
   Timestamp: "timestamp",
-  Name: "name",
   Usage: "total_tokens",
   Latency: "duration_ms",
 }
@@ -769,6 +768,7 @@ export default function NativeTracePage({
     refresh: listRefresh,
     queryKey: view === "trace" ? traceQueryKey : sessionQueryKey,
     fetchStatus: view === "trace" ? traceFetchStatus : sessionFetchStatus,
+    localSort: view === "trace" ? `${sortField}.${sortOrder}` : undefined,
     enabled: listEnabled,
   })
 
@@ -1194,12 +1194,8 @@ export default function NativeTracePage({
     ["duration_ms", "traceFilters.duration"],
   ] as const
   const traceCapacityExceeded = isTraceCapacityError(tracesQueryError)
-  const traceSortCapacityMessage =
-    sortField === "name"
-      ? "traceFilters.nameSortCapacity"
-      : sortField === "total_tokens"
-        ? "traceFilters.tokenSortCapacity"
-        : null
+  const tokenSortCapacityExceeded =
+    traceCapacityExceeded && sortField === "total_tokens"
 
   const columns = [
     "Timestamp",
@@ -1505,9 +1501,7 @@ export default function NativeTracePage({
                   <select
                     aria-label={t("traceFilters.sort")}
                     className="h-8 max-w-full rounded-md border border-input bg-background px-2 text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none md:hidden"
-                    value={
-                      sortField === "name" ? "" : `${sortField}.${sortOrder}`
-                    }
+                    value={`${sortField}.${sortOrder}`}
                     onChange={(event) => {
                       const [field, direction] = event.target.value.split(".")
                       setSortField(field as SortField)
@@ -1515,11 +1509,6 @@ export default function NativeTracePage({
                       setPage(1)
                     }}
                   >
-                    {sortField === "name" && (
-                      <option value="" disabled>
-                        {t("traceFilters.sort")}
-                      </option>
-                    )}
                     {sortOptions.flatMap(([field, label]) =>
                       (["desc", "asc"] as const).map((direction) => (
                         <option
@@ -1679,13 +1668,14 @@ export default function NativeTracePage({
                   <OctagonAlert className="size-5 text-destructive" />
                   <p className="text-sm text-muted-foreground">
                     {t(
-                      traceCapacityExceeded
-                        ? (traceSortCapacityMessage ??
-                            "traceFilters.queryCapacity")
-                        : "traceLabels.dataLoadFailed"
+                      tokenSortCapacityExceeded
+                        ? "traceFilters.tokenSortCapacity"
+                        : traceCapacityExceeded
+                          ? "traceFilters.queryCapacity"
+                          : "traceLabels.dataLoadFailed"
                     )}
                   </p>
-                  {traceCapacityExceeded && traceSortCapacityMessage ? (
+                  {tokenSortCapacityExceeded ? (
                     <Button
                       variant="outline"
                       size="sm"
